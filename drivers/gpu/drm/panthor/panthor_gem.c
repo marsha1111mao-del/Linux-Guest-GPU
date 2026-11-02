@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 #include <linux/overflow.h>
 #include <linux/proxy_vmshm.h>
+#include <linux/realm_gpu.h>
 #include <linux/slab.h>
 
 #include <drm/panthor_drm.h>
@@ -27,7 +28,8 @@ bool panthor_gem_realm_gpu_enabled(void)
 static bool panthor_gem_realm_private_bo(struct panthor_gem_object *bo)
 {
 	return panthor_gem_realm_gpu_enabled() &&
-	       !bo->base.base.import_attach && !panthor_gem_is_vmshm_backed(bo);
+	       !bo->base.base.import_attach && !panthor_gem_is_vmshm_backed(bo) &&
+	       !panthor_gem_is_private(bo);
 }
 
 static int panthor_gem_share_realm_gpu_pages(struct panthor_gem_object *bo)
@@ -403,6 +405,82 @@ static const struct drm_gem_object_funcs panthor_gem_funcs = {
 	.export = panthor_gem_prime_export,
 	.vm_ops = &drm_gem_shmem_vm_ops,
 };
+
+static int private_gem_pin(struct drm_gem_object *obj)
+{
+	return -EACCES;
+}
+
+static struct sg_table *private_gem_sg(struct drm_gem_object *obj)
+{
+	return ERR_PTR(-EACCES);
+}
+
+static int private_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	return -EACCES;
+}
+
+static int private_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	return -EACCES;
+}
+
+static struct dma_buf *private_gem_export(struct drm_gem_object *obj, int flags)
+{
+	return ERR_PTR(-EACCES);
+}
+
+static const struct drm_gem_object_funcs private_gem_funcs = {
+	.free = panthor_gem_free_object,
+	.print_info = drm_gem_shmem_object_print_info,
+	.pin = private_gem_pin,
+	.get_sg_table = private_gem_sg,
+	.vmap = private_gem_vmap,
+	.mmap = private_gem_mmap,
+	.export = private_gem_export,
+};
+
+int panthor_gem_create_private_with_handle(struct drm_file *file,
+		struct drm_device *ddev, struct panthor_vm *exclusive_vm,
+		u64 *size, u32 flags, u32 *handle, u64 channel, u64 private_handle)
+{
+	struct realm_gpu_call call = { .operation = REALM_GPU_BO_INSPECT,
+		.handle = channel, .args = { private_handle } };
+	struct drm_gem_shmem_object *shmem;
+	struct panthor_gem_object *bo;
+	int ret;
+
+	if (!size || !handle || !*size || *size > U64_MAX - (PAGE_SIZE - 1) ||
+	    !channel || !private_handle)
+		return -EINVAL;
+	ret = realm_gpu_private_call(&call);
+	if (ret)
+		return ret;
+	if (call.status || call.result[0] != PAGE_ALIGN(*size))
+		return -EACCES;
+	/* Creates the GEM and empty shmem file only. No pages are pinned or
+	 * allocated; every CPU/backing/export operation uses the deny funcs.
+	 */
+	shmem = drm_gem_shmem_create(ddev, *size);
+	if (IS_ERR(shmem))
+		return PTR_ERR(shmem);
+	bo = to_panthor_bo(&shmem->base);
+	bo->flags = flags;
+	bo->rmm_private_handle = private_handle;
+	bo->rmm_channel = channel;
+	bo->base.base.funcs = &private_gem_funcs;
+	if (exclusive_vm) {
+		bo->exclusive_vm_root_gem = panthor_vm_root_gem(exclusive_vm);
+		drm_gem_object_get(bo->exclusive_vm_root_gem);
+		bo->base.base.resv = bo->exclusive_vm_root_gem->resv;
+	}
+	ret = drm_gem_handle_create(file, &shmem->base, handle);
+	if (!ret)
+		*size = shmem->base.size;
+	drm_gem_object_put(&shmem->base);
+	return ret;
+}
 
 /**
  * panthor_gem_create_object - Implementation of driver->gem_create_object.

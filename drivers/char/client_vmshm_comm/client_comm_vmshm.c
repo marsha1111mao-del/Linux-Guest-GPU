@@ -47,6 +47,7 @@ struct client_comm_vmshm_dev {
 	/* Validated, private geometry and locally owned ring progress. */
 	struct proxy_comm_vmshm_queue_object queues[PROXY_COMM_VMSHM_MAX_QUEUES];
 	u32 tx_avail[PROXY_COMM_VMSHM_MAX_QUEUES];
+	u32 tx_used[PROXY_COMM_VMSHM_MAX_QUEUES];
 	u32 rx_used[PROXY_COMM_VMSHM_MAX_QUEUES];
 	phys_addr_t gpa;
 	resource_size_t size;
@@ -562,6 +563,7 @@ static int client_comm_vmshm_attach_layout(struct client_comm_vmshm_dev *d)
 
 	d->hdr = h;
 	memset(d->tx_avail, 0, sizeof(d->tx_avail));
+	memset(d->tx_used, 0, sizeof(d->tx_used));
 	memset(d->rx_used, 0, sizeof(d->rx_used));
 	for (i = 0; i < PROXY_COMM_VMSHM_INIT_RETRIES; i++) {
 		magic = smp_load_acquire(&h->magic);
@@ -617,9 +619,16 @@ static int client_comm_vmshm_queue_send(struct client_comm_vmshm_dev *d,
 		return -EINVAL;
 
 	avail_idx = d->tx_avail[queue_id];
-	used_idx = smp_load_acquire(&used->idx);
-	if (avail_idx - used_idx >= q->queue_size)
-		return -EAGAIN;
+	used_idx = d->tx_used[queue_id];
+	if (avail_idx - used_idx >= q->queue_size) {
+		u32 consumed = smp_load_acquire(&used->idx);
+
+		if (consumed - used_idx > avail_idx - used_idx)
+			return -EPROTO;
+		d->tx_used[queue_id] = consumed;
+		if (avail_idx - consumed >= q->queue_size)
+			return -EAGAIN;
+	}
 
 	ring_idx = avail_idx & q->queue_mask;
 	desc_id = ring_idx;
@@ -628,7 +637,7 @@ static int client_comm_vmshm_queue_send(struct client_comm_vmshm_dev *d,
 	if (!msg)
 		return -EINVAL;
 
-	memset(msg, 0, q->msg_size);
+	memset(msg, 0, sizeof(*msg));
 	msg->type = tx->type;
 	msg->flags = tx->flags;
 	msg->len = tx->len;
@@ -706,8 +715,7 @@ static int client_comm_vmshm_queue_recv(struct client_comm_vmshm_dev *d,
 	shared = client_comm_vmshm_ptr(d, expected_msg_off, sizeof(snapshot));
 	if (!shared)
 		goto out_used;
-	/* Copy a fixed bounded slot before inspecting peer-controlled lengths. */
-	memcpy(snapshot, shared, sizeof(snapshot));
+	memcpy(snapshot, shared, desc->msg_len);
 	barrier();
 
 	if (msg->len > q->msg_size - sizeof(*msg) ||
@@ -825,6 +833,19 @@ u32 client_comm_vmshm_client_vmid(void)
 	return client_comm_vmshm_dev.client_vmid;
 }
 EXPORT_SYMBOL_GPL(client_comm_vmshm_client_vmid);
+
+u64 client_comm_vmshm_rmm_channel(void)
+{
+	struct client_comm_vmshm_dev *d = &client_comm_vmshm_dev;
+	u64 id = 0;
+
+	mutex_lock(&d->lock);
+	if (d->realm && !d->quiescing)
+		id = d->realm->channel;
+	mutex_unlock(&d->lock);
+	return id;
+}
+EXPORT_SYMBOL_GPL(client_comm_vmshm_rmm_channel);
 
 static int client_comm_vmshm_send_to_proxy(const struct vmshm_comm_tx *tx,
 					 struct client_comm_vmshm_rpc_sample *sample)

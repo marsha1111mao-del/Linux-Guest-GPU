@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/proxy_vmshm.h>
+#include <linux/realm_gpu.h>
 
 #include <drm/drm_auth.h>
 #include <drm/drm_debugfs.h>
@@ -35,6 +36,10 @@
 #include "panthor_mmu.h"
 #include "panthor_regs.h"
 #include "panthor_sched.h"
+
+static bool panthor_rmm_service;
+module_param_named(rmm_service, panthor_rmm_service, bool, 0444);
+MODULE_PARM_DESC(rmm_service, "Metadata-only Proxy service; hand MMIO to RMM before accepting private Clients");
 
 struct panthor_job_irq_stats {
 	u64 raw_entries;
@@ -1385,13 +1390,49 @@ static int panthor_ioctl_dev_query(struct drm_device *ddev, void *data,
 	}
 }
 
+static int panthor_vmshm_rmm_csif_info(struct drm_panthor_csif_info *info)
+{
+	struct realm_gpu_call state = { .operation = REALM_GPU_FW_INSPECT };
+	struct realm_gpu_call groups = { .operation = REALM_GPU_FW_PROPERTIES };
+	struct realm_gpu_call streams = { .operation = REALM_GPU_FW_PROPERTIES, .args = { 1 } };
+	int ret;
+
+	ret = realm_gpu_private_call_checked(&state);
+	if (ret)
+		return ret;
+	if (state.result[0] != 7) /* RMM CONFIGURED, not just a sealed image. */
+		return -EBUSY;
+	ret = realm_gpu_private_call_checked(&groups);
+	if (ret)
+		return ret;
+	ret = realm_gpu_private_call_checked(&streams);
+	if (ret)
+		return ret;
+	if (!groups.result[2] || groups.result[2] > 31 ||
+	    !streams.result[0] || streams.result[0] > 32 || streams.result[1] > U32_MAX)
+		return -EPROTO;
+	*info = (struct drm_panthor_csif_info) {
+		.csg_slot_count = groups.result[2],
+		.cs_slot_count = streams.result[0],
+		.cs_reg_count = (streams.result[1] & 255) + 1,
+		.scoreboard_slot_count = (streams.result[1] >> 8) & 255,
+		.unpreserved_cs_reg_count = 4,
+	};
+	if (info->cs_reg_count < info->unpreserved_cs_reg_count ||
+	    !info->scoreboard_slot_count || info->scoreboard_slot_count > 16)
+		return -EPROTO;
+	return 0;
+}
+
 static int
 panthor_vmshm_fill_dev_query(struct panthor_device *ptdev,
 			     const struct panthor_vmshm_dev_query_req *req,
 			     struct panthor_vmshm_dev_query_rsp *rsp)
 {
 	const void *info;
+	struct drm_panthor_csif_info rmm_csif;
 	u32 info_size, min_size;
+	int ret;
 
 	if (req->flags & ~PANTHOR_VMSHM_DEV_QUERY_F_DATA)
 		return -EINVAL;
@@ -1424,6 +1465,12 @@ panthor_vmshm_fill_dev_query(struct panthor_device *ptdev,
 		return -EINVAL;
 	if (info_size > sizeof(rsp->data))
 		return -EOVERFLOW;
+	if (ptdev->rmm_service && req->type == DRM_PANTHOR_DEV_QUERY_CSIF_INFO) {
+		ret = panthor_vmshm_rmm_csif_info(&rmm_csif);
+		if (ret)
+			return ret;
+		info = &rmm_csif;
+	}
 
 	rsp->data_len = min(req->size, info_size);
 	memcpy(rsp->data, info, rsp->data_len);
@@ -1593,7 +1640,8 @@ void panthor_vmshm_session_close(struct panthor_vmshm_session *session)
 		idr_destroy(&session->file.syncobj_idr);
 	}
 	last_session = atomic_dec_and_test(&panthor_vmshm_active_sessions);
-	if (last_session) {
+	if (last_session && !ptdev->rmm_service) {
+		panthor_sched_dump_irq_tail_stats(ptdev);
 		panthor_submit_stats_dump_current_if_enabled("vmshm-last-session-close");
 		panthor_job_irq_stats_dump_current_if_enabled("vmshm-last-session-close");
 	}
@@ -1617,7 +1665,7 @@ int panthor_vmshm_vm_create(struct panthor_vmshm_session *session,
 	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
 		return -ENODEV;
 
-	ret = panthor_vm_pool_create_vm(pfile->ptdev, pfile->vms, args);
+	ret = panthor_vm_pool_create_vm(pfile->ptdev, pfile->vms, args, true);
 	if (ret >= 0) {
 		args->id = ret;
 		ret = 0;
@@ -1627,6 +1675,58 @@ int panthor_vmshm_vm_create(struct panthor_vmshm_session *session,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(panthor_vmshm_vm_create);
+
+int panthor_vmshm_vm_create_private(struct panthor_vmshm_session *session,
+		struct drm_panthor_vm_create *args, u64 channel, u64 context)
+{
+	struct panthor_file *pfile;
+	int cookie, ret;
+
+	if (!session || !session->pfile || !args)
+		return -EINVAL;
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+	ret = panthor_vm_pool_create_private_vm(pfile->ptdev, pfile->vms, args,
+						channel, context);
+	if (ret >= 0) {
+		args->id = ret;
+		ret = 0;
+	}
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_vm_create_private);
+
+int panthor_vmshm_bo_import_private(struct panthor_vmshm_session *session,
+		struct drm_panthor_bo_create *args, u64 channel, u64 private_handle)
+{
+	struct panthor_vm *vm = NULL;
+	struct panthor_file *pfile;
+	int cookie, ret;
+
+	if (!session || !session->pfile || !args || !args->size || args->pad ||
+	    (args->flags & ~PANTHOR_BO_FLAGS))
+		return -EINVAL;
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+	if (args->exclusive_vm_id) {
+		vm = panthor_vm_pool_get_vm(pfile->vms, args->exclusive_vm_id);
+		if (!vm) {
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+	ret = panthor_gem_create_private_with_handle(&session->file,
+		&pfile->ptdev->base, vm, &args->size, args->flags, &args->handle,
+		channel, private_handle);
+	panthor_vm_put(vm);
+out:
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_bo_import_private);
 
 int panthor_vmshm_vm_destroy(struct panthor_vmshm_session *session,
 			     __u32 vm_id)
@@ -1661,6 +1761,8 @@ int panthor_vmshm_bo_create_from_payload(struct panthor_vmshm_session *session,
 		return -EINVAL;
 
 	pfile = session->pfile;
+	if (pfile->ptdev->rmm_service)
+		return -EOPNOTSUPP;
 	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
 		return -ENODEV;
 
@@ -1971,6 +2073,7 @@ panthor_vmshm_vm_bind_async(struct panthor_vmshm_session *session,
 			    const struct drm_panthor_sync_op *syncs,
 			    const __u32 *sync_starts,
 			    const __u32 *sync_counts, __u32 sync_count,
+			    const __u64 *authorizations,
 			    __u32 *failed_op)
 {
 	struct panthor_submit_ctx ctx;
@@ -2016,7 +2119,8 @@ panthor_vmshm_vm_bind_async(struct panthor_vmshm_session *session,
 		op.syncs.stride = sizeof(*op_syncs);
 		op.syncs.array = 0;
 
-		job = panthor_vm_bind_job_create(&session->file, vm, &op);
+		job = panthor_vm_bind_job_create(&session->file, vm, &op,
+					       authorizations ? authorizations[i] : 0);
 		if (IS_ERR(job)) {
 			ret = PTR_ERR(job);
 			if (failed_op)
@@ -2068,6 +2172,7 @@ int panthor_vmshm_vm_bind(struct panthor_vmshm_session *session, __u32 vm_id,
 			  const __u32 *sync_starts,
 			  const __u32 *sync_counts, __u32 sync_count,
 			  __u32 flags,
+			  const __u64 *authorizations,
 			  __u32 *failed_op)
 {
 	struct panthor_file *pfile;
@@ -2103,14 +2208,15 @@ int panthor_vmshm_vm_bind(struct panthor_vmshm_session *session, __u32 vm_id,
 		ret = panthor_vmshm_vm_bind_async(session, vm, ops,
 						  op_count, syncs, sync_starts,
 						  sync_counts, sync_count,
-						  failed_op);
+						  authorizations, failed_op);
 	} else {
 		if (sync_count)
 			ret = -EINVAL;
 
 		for (i = 0; !ret && i < op_count; i++) {
 			ret = panthor_vm_bind_exec_sync_op(&session->file, vm,
-							   &ops[i]);
+							   &ops[i],
+							   authorizations ? authorizations[i] : 0);
 			if (ret) {
 				if (failed_op)
 					*failed_op = i;
@@ -2176,6 +2282,8 @@ int panthor_vmshm_group_create(struct panthor_vmshm_session *session,
 		return -EACCES;
 
 	pfile = session->pfile;
+	if (pfile->ptdev->rmm_service)
+		return -EOPNOTSUPP;
 	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
 		return -ENODEV;
 
@@ -2236,6 +2344,8 @@ int panthor_vmshm_group_submit(struct panthor_vmshm_session *session,
 			       const __u32 *sync_counts,
 			       __u32 job_count)
 {
+	struct drm_sched_job *dispatch_jobs[PANTHOR_VMSHM_MAX_GROUP_SUBMITS] = { 0 };
+	u32 dispatch_count = 0;
 	struct panthor_file *pfile;
 	struct panthor_submit_ctx ctx;
 	struct panthor_submit_stats_sample stats = {
@@ -2272,6 +2382,8 @@ int panthor_vmshm_group_submit(struct panthor_vmshm_session *session,
 	}
 
 	pfile = session->pfile;
+	if (pfile->ptdev->rmm_service)
+		return -EOPNOTSUPP;
 	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
 		return -ENODEV;
 
@@ -2336,6 +2448,17 @@ int panthor_vmshm_group_submit(struct panthor_vmshm_session *session,
 	if (ret)
 		goto out_cleanup_submit_ctx;
 
+	for (i = 0; i < job_count; i++) {
+		u32 previous;
+
+		for (previous = 0; previous < dispatch_count; previous++) {
+			if (dispatch_jobs[previous]->sched == ctx.jobs[i].job->sched)
+				break;
+		}
+		if (previous == dispatch_count)
+			dispatch_jobs[dispatch_count++] = panthor_job_get(ctx.jobs[i].job);
+	}
+
 	if (stats_enabled) {
 		stats_phase_start = panthor_submit_stats_now(stats_enabled);
 		panthor_submit_ctx_push_jobs_stats(&ctx, panthor_job_update_resvs, &stats);
@@ -2348,6 +2471,11 @@ out_cleanup_submit_ctx:
 	stats_phase_start = panthor_submit_stats_now(stats_enabled);
 	panthor_submit_ctx_cleanup(&ctx, panthor_job_put);
 	panthor_submit_stats_accum(&stats.cleanup_ns, stats_phase_start);
+	for (i = 0; i < dispatch_count; i++) {
+		if (!ret && drm_sched_run_job_now(dispatch_jobs[i]->sched))
+			drm_info_once(&pfile->ptdev->base, "Inline native ready-job dispatch\n");
+		panthor_job_put(dispatch_jobs[i]);
+	}
 
 out_dev_exit:
 	panthor_submit_stats_commit(&stats);
@@ -2368,6 +2496,8 @@ int panthor_vmshm_tiler_heap_create(struct panthor_vmshm_session *session,
 		return -EINVAL;
 
 	pfile = session->pfile;
+	if (pfile->ptdev->rmm_service)
+		return -EOPNOTSUPP;
 	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
 		return -ENODEV;
 
@@ -2457,7 +2587,7 @@ static int panthor_ioctl_vm_create(struct drm_device *ddev, void *data,
 	if (!drm_dev_enter(ddev, &cookie))
 		return -ENODEV;
 
-	ret = panthor_vm_pool_create_vm(ptdev, pfile->vms, args);
+	ret = panthor_vm_pool_create_vm(ptdev, pfile->vms, args, false);
 	if (ret >= 0) {
 		args->id = ret;
 		ret = 0;
@@ -2862,7 +2992,7 @@ static int panthor_ioctl_vm_bind_async(struct drm_device *ddev,
 		struct drm_panthor_vm_bind_op *op = &jobs_args[i];
 		struct drm_sched_job *job;
 
-		job = panthor_vm_bind_job_create(file, vm, op);
+		job = panthor_vm_bind_job_create(file, vm, op, 0);
 		if (IS_ERR(job)) {
 			ret = PTR_ERR(job);
 			goto out_cleanup_submit_ctx;
@@ -2956,7 +3086,7 @@ static int panthor_ioctl_vm_bind_sync(struct drm_device *ddev,
 
 	stats_phase_start = panthor_submit_stats_now(stats_enabled);
 	for (u32 i = 0; i < args->ops.count; i++) {
-		ret = panthor_vm_bind_exec_sync_op(file, vm, &jobs_args[i]);
+		ret = panthor_vm_bind_exec_sync_op(file, vm, &jobs_args[i], 0);
 		if (ret) {
 			/* Update ops.count so the user knows where things failed. */
 			args->ops.count = i;
@@ -3022,6 +3152,11 @@ static int panthor_open(struct drm_device *ddev, struct drm_file *file)
 	struct panthor_file *pfile;
 	int ret;
 
+	/* Private imported objects are exposed only through the checked bridge.
+	 * No local native ioctls, MMIO mmap or prime-import escape paths.
+	 */
+	if (ptdev->rmm_service)
+		return -EACCES;
 	if (!try_module_get(THIS_MODULE))
 		return -EINVAL;
 
@@ -3176,6 +3311,7 @@ static int panthor_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	platform_set_drvdata(pdev, ptdev);
+	ptdev->rmm_service = panthor_rmm_service;
 
 	ret = panthor_device_init(ptdev);
 	if (ret)

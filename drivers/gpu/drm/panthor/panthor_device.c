@@ -12,6 +12,7 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/realm_gpu.h>
 #include <linux/reset.h>
 
 #include <drm/drm_drv.h>
@@ -52,6 +53,13 @@ void panthor_device_unplug(struct panthor_device *ptdev)
 	 * future callers will wait on ptdev->unplug.done anyway.
 	 */
 	mutex_unlock(&ptdev->unplug.lock);
+	if (ptdev->rmm_service) {
+		/* No native GPU IRQ, firmware, reset worker or runtime PM exists.
+		 * RMM retains live resources; unplug is not a completion/revoke proof.
+		 */
+		complete_all(&ptdev->unplug.done);
+		return;
+	}
 
 	drm_WARN_ON(&ptdev->base, pm_runtime_get_sync(ptdev->base.dev) < 0);
 
@@ -131,6 +139,49 @@ static void panthor_device_free_page(struct drm_device *ddev, void *data)
 	__free_page(data);
 }
 
+static int panthor_device_init_rmm_service(struct panthor_device *ptdev)
+{
+	struct realm_gpu_call isolate = { .operation = REALM_GPU_SERVICE_ISOLATE };
+	struct arm_smccc_res claim;
+	struct resource *res;
+	int ret;
+
+	if (!cc_platform_has(CC_ATTR_MEM_ENCRYPT))
+		return -EOPNOTSUPP;
+	ptdev->iomem = devm_platform_get_and_ioremap_resource(
+		to_platform_device(ptdev->base.dev), 0, &res);
+	if (IS_ERR(ptdev->iomem))
+		return PTR_ERR(ptdev->iomem);
+	ptdev->phys_addr = res->start;
+	arm_smccc_1_1_smc(SMC_RSI_OPENCCA_GPU_CONTROL, 0, 0, 0, 0, 0, 0, 0, &claim);
+	if (claim.a0 != RSI_SUCCESS) {
+		ret = -EPERM;
+		goto out_unmap;
+	}
+	/* Advisory hardware capabilities only, before any private Client exists.
+	 * No native IRQ/firmware/scheduler is started. RMM independently validates
+	 * execution geometry; this snapshot never grants mapping or launch rights.
+	 */
+	panthor_gpu_init_info(ptdev);
+	ret = realm_gpu_private_call_checked(&isolate);
+	if (!ret && (isolate.result[0] != 1 || isolate.result[1] ||
+		     isolate.result[2] || isolate.result[3]))
+		ret = -EPROTO;
+out_unmap:
+	/* There must be no subsequent native access, including teardown/PM. */
+	devm_iounmap(ptdev->base.dev, ptdev->iomem);
+	ptdev->iomem = NULL;
+	if (ret)
+		return ret;
+	ret = panthor_mmu_init(ptdev);
+	if (ret)
+		return ret;
+	ret = drm_dev_register(&ptdev->base, 0);
+	if (!ret)
+		drm_info(&ptdev->base, "RMM metadata service registered; no native MMIO/IRQ/firmware execution\n");
+	return ret;
+}
+
 int panthor_device_init(struct panthor_device *ptdev)
 {
 	u32 *dummy_page_virt;
@@ -149,6 +200,8 @@ int panthor_device_init(struct panthor_device *ptdev)
 	ret = drmm_mutex_init(&ptdev->base, &ptdev->pm.mmio_lock);
 	if (ret)
 		return ret;
+	if (ptdev->rmm_service)
+		return panthor_device_init_rmm_service(ptdev);
 
 	atomic_set(&ptdev->pm.state, PANTHOR_DEVICE_PM_STATE_ACTIVE);
 	p = alloc_page(GFP_KERNEL | __GFP_ZERO);
@@ -430,6 +483,8 @@ int panthor_device_resume(struct device *dev)
 	struct panthor_device *ptdev = dev_get_drvdata(dev);
 	int ret, cookie;
 
+	if (ptdev->rmm_service)
+		return 0;
 	if (atomic_read(&ptdev->pm.state) != PANTHOR_DEVICE_PM_STATE_SUSPENDED)
 		return -EINVAL;
 
@@ -506,6 +561,8 @@ int panthor_device_suspend(struct device *dev)
 	struct panthor_device *ptdev = dev_get_drvdata(dev);
 	int ret, cookie;
 
+	if (ptdev->rmm_service)
+		return 0;
 	if (atomic_read(&ptdev->pm.state) != PANTHOR_DEVICE_PM_STATE_ACTIVE)
 		return -EINVAL;
 

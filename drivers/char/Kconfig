@@ -435,6 +435,9 @@ config REALM_XSHM
 	  RMM-authenticated channels and manage persistent event sequences.
 	  Requires the matching experimental OpenCCA RMM interface. This
 	  includes a bounded protected data pool and RMM-controlled notifications.
+	  A privileged bring-up interface also allocates Client-private GPU BOs
+	  and requests RMM-owned page tables; actual GPU activation requires a
+	  separately implemented trusted device backend.
 	  The device is not registered in ordinary VMs.
 
 endmenu

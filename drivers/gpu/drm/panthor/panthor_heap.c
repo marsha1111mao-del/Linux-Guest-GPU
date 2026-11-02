@@ -331,13 +331,25 @@ int panthor_heap_create(struct panthor_heap_pool *pool,
 		ret = xa_alloc(&pool->xa, &id, heap,
 			       XA_LIMIT(0, MAX_HEAPS_PER_POOL - 1), GFP_KERNEL);
 		if (!ret) {
+			u32 gpu_ctx_offset = panthor_get_heap_ctx_offset(pool, id);
+			u32 gpu_ctx_size = panthor_heap_ctx_stride(pool->ptdev);
 			void *gpu_ctx = panthor_get_heap_ctx(pool, id);
 
-			memset(gpu_ctx, 0, panthor_heap_ctx_stride(pool->ptdev));
+			memset(gpu_ctx, 0, gpu_ctx_size);
+			ret = panthor_kernel_bo_sync_for_device(pool->ptdev,
+							       pool->gpu_contexts,
+							       gpu_ctx_offset,
+							       gpu_ctx_size);
+			if (ret) {
+				xa_erase(&pool->xa, id);
+				goto out_unlock;
+			}
 			*heap_ctx_gpu_va = panthor_kernel_bo_gpuva(pool->gpu_contexts) +
-					   panthor_get_heap_ctx_offset(pool, id);
+						   gpu_ctx_offset;
 		}
 	}
+
+out_unlock:
 	up_write(&pool->lock);
 
 	if (ret)

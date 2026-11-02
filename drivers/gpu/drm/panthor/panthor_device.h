@@ -92,6 +92,9 @@ struct panthor_device {
 	/** @base: Base drm_device. */
 	struct drm_device base;
 
+	/* Metadata-only Proxy service: RMM owns firmware, MMIO and execution. */
+	bool rmm_service;
+
 	/** @phys_addr: Physical address of the iomem region. */
 	phys_addr_t phys_addr;
 
@@ -214,6 +217,8 @@ void panthor_device_unplug(struct panthor_device *ptdev);
  */
 static inline void panthor_device_schedule_reset(struct panthor_device *ptdev)
 {
+	if (ptdev->rmm_service)
+		return;
 	if (!atomic_cmpxchg(&ptdev->reset.pending, 0, 1) &&
 	    atomic_read(&ptdev->pm.state) == PANTHOR_DEVICE_PM_STATE_ACTIVE)
 		queue_work(ptdev->reset.wq, &ptdev->reset.work);
@@ -311,23 +316,28 @@ const char *panthor_exception_name(struct panthor_device *ptdev,
  *
  * void (*handler)(struct panthor_device *, u32 status);
  */
-#define PANTHOR_IRQ_HANDLER(__name, __reg_prefix, __handler)					\
+#define PANTHOR_IRQ_HANDLER_WITH_HOOKS(__name, __reg_prefix, __handler, __early, __post)	\
 static irqreturn_t panthor_ ## __name ## _irq_raw_handler(int irq, void *data)			\
 {												\
 	struct panthor_irq *pirq = data;							\
 	struct panthor_device *ptdev = pirq->ptdev;						\
 	u64 __stats_start = panthor_ ## __name ## _irq_stats_raw_begin();			\
+	void (*early)(struct panthor_device *, u32) = __early;				\
+	u32 status;									\
 												\
 	if (atomic_read(&pirq->suspended)) {							\
 		panthor_ ## __name ## _irq_stats_raw_end(__stats_start, false);		\
 		return IRQ_NONE;								\
 	}											\
-	if (!gpu_read(ptdev, __reg_prefix ## _INT_STAT)) {					\
+	status = gpu_read(ptdev, __reg_prefix ## _INT_STAT);					\
+	if (!status) {									\
 		panthor_ ## __name ## _irq_stats_raw_end(__stats_start, false);		\
 		return IRQ_NONE;								\
 	}											\
 												\
 	gpu_write(ptdev, __reg_prefix ## _INT_MASK, 0);						\
+	if (early)									\
+		early(ptdev, status);							\
 	panthor_ ## __name ## _irq_stats_raw_end(__stats_start, true);			\
 	return IRQ_WAKE_THREAD;									\
 }												\
@@ -337,6 +347,7 @@ static irqreturn_t panthor_ ## __name ## _irq_threaded_handler(int irq, void *da
 	struct panthor_irq *pirq = data;							\
 	struct panthor_device *ptdev = pirq->ptdev;						\
 	irqreturn_t ret = IRQ_NONE;								\
+	void (*post)(struct panthor_device *) = __post;					\
 	u64 __stats_start = panthor_ ## __name ## _irq_stats_thread_begin();		\
 												\
 	while (true) {										\
@@ -354,6 +365,8 @@ static irqreturn_t panthor_ ## __name ## _irq_threaded_handler(int irq, void *da
 	if (!atomic_read(&pirq->suspended))							\
 		gpu_write(ptdev, __reg_prefix ## _INT_MASK, pirq->mask);			\
 												\
+	if (ret == IRQ_HANDLED && post)							\
+		post(ptdev);									\
 	panthor_ ## __name ## _irq_stats_thread_end(__stats_start, ret);		\
 	return ret;										\
 }												\
@@ -388,6 +401,12 @@ static int panthor_request_ ## __name ## _irq(struct panthor_device *ptdev,			\
 					 IRQF_SHARED, KBUILD_MODNAME "-" # __name,		\
 					 pirq);							\
 }
+
+#define PANTHOR_IRQ_HANDLER_WITH_POST(__name, __reg_prefix, __handler, __post) \
+	PANTHOR_IRQ_HANDLER_WITH_HOOKS(__name, __reg_prefix, __handler, NULL, __post)
+
+#define PANTHOR_IRQ_HANDLER(__name, __reg_prefix, __handler) \
+	PANTHOR_IRQ_HANDLER_WITH_POST(__name, __reg_prefix, __handler, NULL)
 
 extern struct workqueue_struct *panthor_cleanup_wq;
 

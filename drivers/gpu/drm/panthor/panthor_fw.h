@@ -474,6 +474,8 @@ int panthor_fw_glb_wait_acks(struct panthor_device *ptdev, u32 req_mask, u32 *ac
 			     u32 timeout_ms);
 
 void panthor_fw_ring_csg_doorbells(struct panthor_device *ptdev, u32 csg_slot);
+void panthor_fw_sync_cs_inputs_for_device(struct panthor_device *ptdev,
+					u32 csg_id, u32 cs_mask);
 void panthor_fw_toggle_cs_doorbells(struct panthor_device *ptdev, u32 csg_id,
 				  u32 cs_mask);
 u32 panthor_fw_read_ack(struct panthor_device *ptdev, const u32 *ack_ptr);

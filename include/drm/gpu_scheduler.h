@@ -27,6 +27,7 @@
 #include <drm/spsc_queue.h>
 #include <linux/dma-fence.h>
 #include <linux/completion.h>
+#include <linux/mutex.h>
 #include <linux/xarray.h>
 #include <linux/workqueue.h>
 
@@ -532,6 +533,7 @@ struct drm_gpu_scheduler {
 	struct work_struct		work_run_job;
 	u64				run_job_queue_ts_ns;
 	struct work_struct		work_free_job;
+	struct mutex			dispatch_lock;
 	struct delayed_work		work_tdr;
 	struct list_head		pending_list;
 	spinlock_t			job_list_lock;
@@ -553,6 +555,7 @@ int drm_sched_init(struct drm_gpu_scheduler *sched,
 		   atomic_t *score, const char *name, struct device *dev);
 
 void drm_sched_fini(struct drm_gpu_scheduler *sched);
+bool drm_sched_run_job_now(struct drm_gpu_scheduler *sched);
 int drm_sched_job_init(struct drm_sched_job *job,
 		       struct drm_sched_entity *entity,
 		       u32 credits, void *owner);

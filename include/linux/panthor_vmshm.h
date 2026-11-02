@@ -9,7 +9,7 @@
 
 #include <drm/panthor_drm.h>
 
-#define PANTHOR_VMSHM_ABI_VERSION	2
+#define PANTHOR_VMSHM_ABI_VERSION	4
 #define PANTHOR_VMSHM_POC_CLIENT_VMID	1
 
 #define PANTHOR_VMSHM_MSG_OPEN_SESSION_REQ	0x50544f52U /* "PTOR" */
@@ -87,6 +87,43 @@
 #define PANTHOR_VMSHM_MSG_TRANSFER_CAPTURE_REQ 0x50547952U
 #define PANTHOR_VMSHM_MSG_TRANSFER_CAPTURE_RSP 0x50547953U
 #define PANTHOR_VMSHM_FEATURE_COMPLETION_TIMING (1ULL << 9)
+#define PANTHOR_VMSHM_FEATURE_RMM_MEMORY (1ULL << 10)
+#define PANTHOR_VMSHM_MSG_BO_IMPORT_REQ 0x50547a52U
+#define PANTHOR_VMSHM_MSG_BO_IMPORT_RSP 0x50547a53U
+#define PANTHOR_VMSHM_MSG_VM_IMPORT_REQ 0x50547b52U
+#define PANTHOR_VMSHM_MSG_VM_IMPORT_RSP 0x50547b53U
+
+/* Additive control interface, not a GPU execution capability. Client owns
+ * authorization/dependencies/completion; Proxy requests typed RMM operations
+ * for its existing private group on the authenticated channel. Standalone
+ * PREPARE/START remain for diagnostic prefix publication. READY_LAUNCH peers
+ * use PREPARE_LAUNCH and require the separately advertised feature below.
+ */
+#define PANTHOR_VMSHM_FEATURE_RMM_TASK_CONTROL (1ULL << 11)
+#define PANTHOR_VMSHM_FEATURE_RMM_TASK_READY_LAUNCH (1ULL << 12)
+#define PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH (1ULL << 13)
+#define PANTHOR_VMSHM_MSG_RMM_TASK_REQ 0x50547c52U
+#define PANTHOR_VMSHM_MSG_RMM_TASK_RSP 0x50547c53U
+#define PANTHOR_VMSHM_RMM_TASK_PREPARE 1U
+#define PANTHOR_VMSHM_RMM_TASK_START 2U
+#define PANTHOR_VMSHM_RMM_TASK_QUIESCE 3U
+#define PANTHOR_VMSHM_RMM_TASK_PREPARE_LAUNCH 4U
+#define PANTHOR_VMSHM_RMM_TASK_DISPATCH 5U
+
+struct panthor_vmshm_rmm_task_req {
+	__u64 session_id;
+	__u64 token;
+	__u32 client_group_handle;
+	__u32 action;
+};
+
+struct panthor_vmshm_rmm_task_rsp {
+	__s32 ret;
+	__u32 state;
+	__u64 token;
+	__u32 queue;
+	__u32 pad;
+};
 
 /* Each slot publishes one non-reused cookie, never a completion watermark.
  * Zero means no proof. Slot reuse first drains the previous native callback.
@@ -186,6 +223,10 @@ struct panthor_vmshm_vm_create_req {
 	__u32 pad;
 	__u64 user_va_range;
 };
+struct panthor_vmshm_vm_import_req {
+	struct panthor_vmshm_vm_create_req create;
+	__u64 context;
+};
 
 struct panthor_vmshm_vm_create_rsp {
 	__s32 ret;
@@ -209,12 +250,20 @@ struct panthor_vmshm_vm_destroy_rsp {
 struct panthor_vmshm_vm_bind_op {
 	__u32 flags;
 	__u32 client_bo_handle;
-	__u64 bo_offset;
+	/* ABI 3 encodes the aligned offset in 4 KiB pages (up to 16 TiB).
+	 * Keep eight operations and eight syncs within the 476-byte RPC slot.
+	 */
+	__u32 bo_page_offset;
+	__u16 sync_start;
+	__u16 sync_count;
 	__u64 va;
 	__u64 size;
-	__u32 sync_start;
-	__u32 sync_count;
+	/* Private MAP: exact Client-issued RMM grant; zero in shared mode. */
+	__u64 authorization;
 };
+
+#define PANTHOR_VMSHM_VM_BIND_PAGE_SHIFT 12
+static_assert(sizeof(struct panthor_vmshm_vm_bind_op) == 40);
 
 struct panthor_vmshm_vm_bind_sync {
 	__u32 flags;
@@ -257,6 +306,10 @@ struct panthor_vmshm_bo_create_req {
 	__u64 size;
 	__u32 flags;
 	__u32 client_exclusive_vm_id;
+};
+struct panthor_vmshm_bo_import_req {
+	struct panthor_vmshm_bo_create_req create;
+	__u64 private_handle;
 };
 
 struct panthor_vmshm_bo_create_rsp {
@@ -393,6 +446,8 @@ struct panthor_vmshm_syncobj_timeline_array_rsp {
 
 struct panthor_vmshm_group_create_req {
 	__u64 session_id;
+	/* RMM reservation only; zero for the ordinary native group path. */
+	__u64 private_group;
 	__u32 client_vm_id;
 	__u32 queue_count;
 	__u8 max_compute_cores;
@@ -531,6 +586,8 @@ struct panthor_vmshm_plan_exec_req {
 
 static_assert(sizeof(struct panthor_vmshm_group_create_req) <=
 	      PANTHOR_VMSHM_COMM_PAYLOAD_LIMIT);
+static_assert(sizeof(struct panthor_vmshm_rmm_task_req) == 24);
+static_assert(sizeof(struct panthor_vmshm_rmm_task_rsp) == 24);
 static_assert(sizeof(struct panthor_vmshm_vm_bind_req) <=
 	      PANTHOR_VMSHM_COMM_PAYLOAD_LIMIT);
 static_assert(sizeof(struct panthor_vmshm_plan_register_req) <=
@@ -567,6 +624,8 @@ int panthor_vmshm_dev_query(const struct panthor_vmshm_dev_query_req *req,
 			    struct panthor_vmshm_dev_query_rsp *rsp);
 int panthor_vmshm_vm_create(struct panthor_vmshm_session *session,
 			    struct drm_panthor_vm_create *args);
+int panthor_vmshm_vm_create_private(struct panthor_vmshm_session *session,
+		struct drm_panthor_vm_create *args, u64 channel, u64 context);
 int panthor_vmshm_vm_destroy(struct panthor_vmshm_session *session,
 			     __u32 vm_id);
 int panthor_vmshm_vm_bind(struct panthor_vmshm_session *session, __u32 vm_id,
@@ -575,12 +634,15 @@ int panthor_vmshm_vm_bind(struct panthor_vmshm_session *session, __u32 vm_id,
 			  const __u32 *sync_starts,
 			  const __u32 *sync_counts, __u32 sync_count,
 			  __u32 flags,
+			  const __u64 *authorizations,
 			  __u32 *failed_op);
 int panthor_vmshm_vm_get_state(struct panthor_vmshm_session *session,
 			       __u32 vm_id, __u32 *state);
 int panthor_vmshm_bo_create_from_payload(struct panthor_vmshm_session *session,
 					 struct drm_panthor_bo_create *args,
 					 struct proxy_vmshm_object *payload);
+int panthor_vmshm_bo_import_private(struct panthor_vmshm_session *session,
+		struct drm_panthor_bo_create *args, u64 channel, u64 private_handle);
 int panthor_vmshm_bo_destroy(struct panthor_vmshm_session *session,
 			     __u32 bo_handle);
 int panthor_vmshm_syncobj_create(struct panthor_vmshm_session *session,
@@ -666,6 +728,12 @@ panthor_vmshm_vm_destroy(struct panthor_vmshm_session *session, __u32 vm_id)
 {
 	return -ENODEV;
 }
+static inline int
+panthor_vmshm_vm_create_private(struct panthor_vmshm_session *session,
+		struct drm_panthor_vm_create *args, u64 channel, u64 context)
+{
+	return -ENODEV;
+}
 
 static inline int
 panthor_vmshm_vm_bind(struct panthor_vmshm_session *session, __u32 vm_id,
@@ -673,6 +741,7 @@ panthor_vmshm_vm_bind(struct panthor_vmshm_session *session, __u32 vm_id,
 		      const struct drm_panthor_sync_op *syncs,
 		      const __u32 *sync_starts, const __u32 *sync_counts,
 		      __u32 sync_count, __u32 flags,
+		      const __u64 *authorizations,
 		      __u32 *failed_op)
 {
 	if (failed_op)
@@ -698,6 +767,12 @@ panthor_vmshm_bo_create_from_payload(struct panthor_vmshm_session *session,
 
 static inline int
 panthor_vmshm_bo_destroy(struct panthor_vmshm_session *session, __u32 bo_handle)
+{
+	return -ENODEV;
+}
+static inline int
+panthor_vmshm_bo_import_private(struct panthor_vmshm_session *session,
+		struct drm_panthor_bo_create *args, u64 channel, u64 private_handle)
 {
 	return -ENODEV;
 }

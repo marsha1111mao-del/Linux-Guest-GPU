@@ -63,6 +63,9 @@ void panthor_sched_resume(struct panthor_device *ptdev);
 
 void panthor_sched_report_mmu_fault(struct panthor_device *ptdev);
 void panthor_sched_report_fw_events(struct panthor_device *ptdev, u32 events);
+void panthor_sched_try_process_fw_events(struct panthor_device *ptdev);
+void panthor_sched_observe_raw_completions(struct panthor_device *ptdev, u32 events);
+void panthor_sched_dump_irq_tail_stats(struct panthor_device *ptdev);
 
 bool panthor_submit_stats_is_enabled(void);
 void panthor_submit_stats_record_run_job(

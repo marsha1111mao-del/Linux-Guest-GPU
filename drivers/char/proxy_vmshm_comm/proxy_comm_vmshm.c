@@ -30,7 +30,8 @@
 #define PROXY_COMM_VMSHM_NAME		"proxy_comm_vmshm"
 #define PROXY_COMM_VMSHM_SELFTEST_REQ	0x54534551U /* "TSEQ" */
 #define PROXY_COMM_VMSHM_SELFTEST_RSP	0x54534552U /* "TSER" */
-#define PROXY_COMM_VMSHM_MAX_HANDLERS	32
+/* Panthor registers 33 request types, in addition to manager/test services. */
+#define PROXY_COMM_VMSHM_MAX_HANDLERS	64
 #define PROXY_COMM_VMSHM_MAX_CHANNELS	32
 
 enum proxy_comm_vmshm_obj_type {
@@ -57,6 +58,7 @@ struct proxy_comm_vmshm_dev {
 	struct proxy_comm_vmshm_header layout;
 	struct proxy_comm_vmshm_queue_object queues[PROXY_COMM_VMSHM_MAX_QUEUES];
 	u32 tx_avail[PROXY_COMM_VMSHM_MAX_QUEUES];
+	u32 tx_used[PROXY_COMM_VMSHM_MAX_QUEUES];
 	u32 rx_used[PROXY_COMM_VMSHM_MAX_QUEUES];
 	phys_addr_t gpa;
 	resource_size_t size;
@@ -252,6 +254,7 @@ static int proxy_comm_vmshm_queue_reset(struct proxy_comm_vmshm_dev *d,
 	memset(used, 0, used_size);
 	memset(msg_pool, 0, msg_pool_size);
 	d->tx_avail[queue_id] = 0;
+	d->tx_used[queue_id] = 0;
 	d->rx_used[queue_id] = 0;
 	return 0;
 }
@@ -517,9 +520,16 @@ static int proxy_comm_vmshm_queue_send(struct proxy_comm_vmshm_dev *d,
 		return -EINVAL;
 
 	avail_idx = d->tx_avail[queue_id];
-	used_idx = smp_load_acquire(&used->idx);
-	if (avail_idx - used_idx >= q->queue_size)
-		return -EAGAIN;
+	used_idx = d->tx_used[queue_id];
+	if (avail_idx - used_idx >= q->queue_size) {
+		u32 consumed = smp_load_acquire(&used->idx);
+
+		if (consumed - used_idx > avail_idx - used_idx)
+			return -EPROTO;
+		d->tx_used[queue_id] = consumed;
+		if (avail_idx - consumed >= q->queue_size)
+			return -EAGAIN;
+	}
 
 	ring_idx = avail_idx & q->queue_mask;
 	desc_id = ring_idx;
@@ -528,7 +538,7 @@ static int proxy_comm_vmshm_queue_send(struct proxy_comm_vmshm_dev *d,
 	if (!msg)
 		return -EINVAL;
 
-	memset(msg, 0, q->msg_size);
+	memset(msg, 0, sizeof(*msg));
 	msg->type = tx->type;
 	msg->flags = tx->flags;
 	msg->len = tx->len;
@@ -606,8 +616,7 @@ static int proxy_comm_vmshm_queue_recv(struct proxy_comm_vmshm_dev *d,
 	shared = proxy_comm_vmshm_ptr(d, expected_msg_off, sizeof(snapshot));
 	if (!shared)
 		goto out_used;
-	/* Copy a fixed bounded slot before inspecting peer-controlled lengths. */
-	memcpy(snapshot, shared, sizeof(snapshot));
+	memcpy(snapshot, shared, desc->msg_len);
 	barrier();
 
 	if (msg->len > q->msg_size - sizeof(*msg) ||
@@ -756,6 +765,7 @@ static int proxy_comm_vmshm_selftest_wrap(struct proxy_comm_vmshm_dev *d)
 
 static int proxy_comm_vmshm_selftest_full(struct proxy_comm_vmshm_dev *d)
 {
+	struct proxy_comm_vmshm_used_ring *used;
 	struct vmshm_comm_rx rx = {};
 	struct vmshm_comm_tx tx = {
 		.type = PROXY_COMM_VMSHM_SELFTEST_REQ,
@@ -766,6 +776,9 @@ static int proxy_comm_vmshm_selftest_full(struct proxy_comm_vmshm_dev *d)
 	ret = proxy_comm_vmshm_queue_reset(d, 0);
 	if (ret)
 		return ret;
+	used = proxy_comm_vmshm_used(d, &d->queues[0]);
+	if (!used)
+		return -EINVAL;
 
 	for (i = 0; i < PROXY_COMM_VMSHM_QUEUE_SIZE; i++) {
 		tx.seq = i + 1;
@@ -779,11 +792,28 @@ static int proxy_comm_vmshm_selftest_full(struct proxy_comm_vmshm_dev *d)
 	if (ret != -EAGAIN)
 		return -EINVAL;
 
+	WRITE_ONCE(used->idx, PROXY_COMM_VMSHM_QUEUE_SIZE + 1);
+	ret = proxy_comm_vmshm_queue_send(d, 0, &tx);
+	if (ret != -EPROTO)
+		return -EINVAL;
+	WRITE_ONCE(used->idx, U32_MAX);
+	ret = proxy_comm_vmshm_queue_send(d, 0, &tx);
+	if (ret != -EPROTO)
+		return -EINVAL;
+	WRITE_ONCE(used->idx, 0);
+
 	for (i = 0; i < PROXY_COMM_VMSHM_QUEUE_SIZE; i++) {
 		ret = proxy_comm_vmshm_queue_recv(d, 0, &rx);
 		if (ret)
 			return ret;
 	}
+
+	ret = proxy_comm_vmshm_queue_send(d, 0, &tx);
+	if (ret)
+		return ret;
+	ret = proxy_comm_vmshm_queue_recv(d, 0, &rx);
+	if (ret || rx.seq != tx.seq)
+		return ret ?: -EINVAL;
 
 	pr_info("proxy_comm_vmshm: queue full/drain checked\n");
 	return 0;
@@ -921,6 +951,7 @@ restore:
 		return ret;
 	/* Exercise actual u32 progress wrap, not merely ring-mask wrap. */
 	d->tx_avail[0] = U32_MAX - 1;
+	d->tx_used[0] = U32_MAX - 1;
 	d->rx_used[0] = U32_MAX - 1;
 	WRITE_ONCE(avail->idx, U32_MAX - 1);
 	WRITE_ONCE(used->idx, U32_MAX - 1);
@@ -1086,6 +1117,21 @@ u32 proxy_comm_vmshm_channel_client_vmid(struct proxy_comm_vmshm_channel *channe
 	return d ? d->client_vmid : 0;
 }
 EXPORT_SYMBOL_GPL(proxy_comm_vmshm_channel_client_vmid);
+
+u64 proxy_comm_vmshm_channel_rmm_channel(struct proxy_comm_vmshm_channel *channel)
+{
+	struct proxy_comm_vmshm_dev *d = proxy_comm_vmshm_dev_from_channel(channel);
+	u64 id = 0;
+
+	if (!d)
+		return 0;
+	mutex_lock(&d->lock);
+	if (d->realm && !d->quiescing)
+		id = d->realm->channel;
+	mutex_unlock(&d->lock);
+	return id;
+}
+EXPORT_SYMBOL_GPL(proxy_comm_vmshm_channel_rmm_channel);
 
 int proxy_comm_vmshm_send_to_channel(struct proxy_comm_vmshm_channel *channel,
 				     const struct vmshm_comm_tx *tx)

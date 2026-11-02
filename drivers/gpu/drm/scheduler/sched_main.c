@@ -1291,10 +1291,8 @@ EXPORT_SYMBOL(drm_sched_pick_best);
  *
  * @w: free job work
  */
-static void drm_sched_free_job_work(struct work_struct *w)
+static void drm_sched_free_job(struct drm_gpu_scheduler *sched)
 {
-	struct drm_gpu_scheduler *sched =
-		container_of(w, struct drm_gpu_scheduler, work_free_job);
 	struct drm_sched_job *job;
 
 	if (READ_ONCE(sched->pause_submit))
@@ -1306,6 +1304,16 @@ static void drm_sched_free_job_work(struct work_struct *w)
 
 	drm_sched_run_free_queue(sched);
 	drm_sched_run_job_queue(sched);
+}
+
+static void drm_sched_free_job_work(struct work_struct *work)
+{
+	struct drm_gpu_scheduler *sched =
+		container_of(work, struct drm_gpu_scheduler, work_free_job);
+
+	mutex_lock(&sched->dispatch_lock);
+	drm_sched_free_job(sched);
+	mutex_unlock(&sched->dispatch_lock);
 }
 
 static void drm_sched_run_job_work_stats(struct drm_gpu_scheduler *sched)
@@ -1440,10 +1448,8 @@ out_stats:
  *
  * @w: run job work
  */
-static void drm_sched_run_job_work(struct work_struct *w)
+static bool drm_sched_run_job(struct drm_gpu_scheduler *sched)
 {
-	struct drm_gpu_scheduler *sched =
-		container_of(w, struct drm_gpu_scheduler, work_run_job);
 	struct drm_sched_entity *entity;
 	struct dma_fence *fence;
 	struct drm_sched_fence *s_fence;
@@ -1452,22 +1458,22 @@ static void drm_sched_run_job_work(struct work_struct *w)
 
 	if (unlikely(READ_ONCE(drm_sched_run_job_stats_enabled))) {
 		drm_sched_run_job_work_stats(sched);
-		return;
+		return false;
 	}
 
 	if (READ_ONCE(sched->pause_submit))
-		return;
+		return false;
 
 	/* Find entity with a ready job */
 	entity = drm_sched_select_entity(sched);
 	if (!entity)
-		return;	/* No more work */
+		return false;
 
 	sched_job = drm_sched_entity_pop_job(entity);
 	if (!sched_job) {
 		complete_all(&entity->entity_idle);
 		drm_sched_run_job_queue(sched);
-		return;
+		return false;
 	}
 
 	s_fence = sched_job->s_fence;
@@ -1497,7 +1503,35 @@ static void drm_sched_run_job_work(struct work_struct *w)
 
 	wake_up(&sched->job_scheduled);
 	drm_sched_run_job_queue(sched);
+	return true;
 }
+
+static void drm_sched_run_job_work(struct work_struct *work)
+{
+	struct drm_gpu_scheduler *sched =
+		container_of(work, struct drm_gpu_scheduler, work_run_job);
+
+	mutex_lock(&sched->dispatch_lock);
+	drm_sched_run_job(sched);
+	mutex_unlock(&sched->dispatch_lock);
+}
+
+bool drm_sched_run_job_now(struct drm_gpu_scheduler *sched)
+{
+	bool dispatched;
+
+	if (!mutex_trylock(&sched->dispatch_lock))
+		return false;
+	if (READ_ONCE(sched->pause_submit)) {
+		mutex_unlock(&sched->dispatch_lock);
+		return false;
+	}
+	cancel_work(&sched->work_run_job);
+	dispatched = drm_sched_run_job(sched);
+	mutex_unlock(&sched->dispatch_lock);
+	return dispatched;
+}
+EXPORT_SYMBOL_GPL(drm_sched_run_job_now);
 
 /**
  * drm_sched_init - Init a gpu scheduler instance
@@ -1583,6 +1617,7 @@ int drm_sched_init(struct drm_gpu_scheduler *sched,
 	init_waitqueue_head(&sched->job_scheduled);
 	INIT_LIST_HEAD(&sched->pending_list);
 	spin_lock_init(&sched->job_list_lock);
+	mutex_init(&sched->dispatch_lock);
 	atomic_set(&sched->credit_count, 0);
 	INIT_DELAYED_WORK(&sched->work_tdr, drm_sched_job_timedout);
 	INIT_WORK(&sched->work_run_job, drm_sched_run_job_work);
@@ -1715,6 +1750,8 @@ EXPORT_SYMBOL(drm_sched_wqueue_ready);
 void drm_sched_wqueue_stop(struct drm_gpu_scheduler *sched)
 {
 	WRITE_ONCE(sched->pause_submit, true);
+	mutex_lock(&sched->dispatch_lock);
+	mutex_unlock(&sched->dispatch_lock);
 	cancel_work_sync(&sched->work_run_job);
 	cancel_work_sync(&sched->work_free_job);
 }

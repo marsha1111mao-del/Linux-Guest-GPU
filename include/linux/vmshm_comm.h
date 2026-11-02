@@ -63,6 +63,7 @@ bool proxy_comm_vmshm_channel_get(struct proxy_comm_vmshm_channel *channel);
 void proxy_comm_vmshm_channel_put(struct proxy_comm_vmshm_channel *channel);
 int proxy_comm_vmshm_quiesce(struct device *dev);
 u32 proxy_comm_vmshm_channel_client_vmid(struct proxy_comm_vmshm_channel *channel);
+u64 proxy_comm_vmshm_channel_rmm_channel(struct proxy_comm_vmshm_channel *channel);
 int proxy_comm_vmshm_send_to_channel(struct proxy_comm_vmshm_channel *channel,
 				     const struct vmshm_comm_tx *tx);
 int proxy_comm_vmshm_register_handler(u32 type,
@@ -81,6 +82,11 @@ static inline int proxy_comm_vmshm_quiesce(struct device *dev) { return -ENODEV;
 
 static inline u32
 proxy_comm_vmshm_channel_client_vmid(struct proxy_comm_vmshm_channel *channel)
+{
+	return 0;
+}
+static inline u64
+proxy_comm_vmshm_channel_rmm_channel(struct proxy_comm_vmshm_channel *channel)
 {
 	return 0;
 }
@@ -113,6 +119,7 @@ bool client_comm_vmshm_get(void);
 void client_comm_vmshm_put(void);
 int client_comm_vmshm_quiesce(struct device *dev);
 u32 client_comm_vmshm_client_vmid(void);
+u64 client_comm_vmshm_rmm_channel(void);
 int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 			   const void *req_payload, u32 req_len,
 			   u32 rsp_type, void *rsp_payload,
@@ -127,6 +134,7 @@ static inline u32 client_comm_vmshm_client_vmid(void)
 {
 	return 0;
 }
+static inline u64 client_comm_vmshm_rmm_channel(void) { return 0; }
 
 static inline int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 					 const void *req_payload, u32 req_len,

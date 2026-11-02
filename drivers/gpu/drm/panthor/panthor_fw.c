@@ -480,7 +480,7 @@ static void panthor_fw_sync_input_for_device(struct panthor_device *ptdev,
 			 where, ret);
 }
 
-static void panthor_fw_sync_cs_inputs_for_device(struct panthor_device *ptdev,
+void panthor_fw_sync_cs_inputs_for_device(struct panthor_device *ptdev,
 						u32 csg_id, u32 cs_mask)
 {
 	struct panthor_fw_iface *iface = &ptdev->fw->iface;
@@ -1200,7 +1200,8 @@ static void panthor_job_irq_handler(struct panthor_device *ptdev, u32 status)
 
 	panthor_sched_report_fw_events(ptdev, status);
 }
-PANTHOR_IRQ_HANDLER(job, JOB, panthor_job_irq_handler);
+PANTHOR_IRQ_HANDLER_WITH_HOOKS(job, JOB, panthor_job_irq_handler,
+	panthor_sched_observe_raw_completions, panthor_sched_try_process_fw_events);
 
 static u64 panthor_fw_read_as_reg64(struct panthor_device *ptdev, u32 lo,
 				    u32 hi)
@@ -1614,8 +1615,6 @@ void panthor_fw_ring_csg_doorbells(struct panthor_device *ptdev, u32 csg_mask)
 		struct panthor_fw_csg_iface *csg = panthor_fw_get_csg_iface(ptdev, csg_id);
 
 		pending &= ~BIT(csg_id);
-		panthor_fw_sync_cs_inputs_for_device(ptdev, csg_id,
-					 GENMASK(csg->control->stream_num - 1, 0));
 		panthor_fw_sync_input_for_device(ptdev, csg->input,
 						 sizeof(*csg->input), "CSG input");
 	}

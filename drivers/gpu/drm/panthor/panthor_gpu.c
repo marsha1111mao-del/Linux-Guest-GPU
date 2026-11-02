@@ -80,7 +80,7 @@ static const struct panthor_model gpu_models[] = {
 	 GPU_IRQ_RESET_COMPLETED | \
 	 GPU_IRQ_CLEAN_CACHES_COMPLETED)
 
-static void panthor_gpu_init_info(struct panthor_device *ptdev)
+void panthor_gpu_init_info(struct panthor_device *ptdev)
 {
 	const struct panthor_model *model;
 	u32 arch_major, product_major;

@@ -80,6 +80,9 @@ struct panthor_gem_object {
 	 */
 	struct proxy_vmshm_object *vmshm_payload;
 	struct drm_gem_object *vmshm_vm_root_gem;
+	/* Metadata only: these Client pages never have Proxy shmem/CPU backing. */
+	u64 rmm_private_handle;
+	u64 rmm_channel;
 };
 
 /**
@@ -145,6 +148,14 @@ panthor_gem_create_vmshm_with_handle(struct drm_file *file,
 				     struct panthor_vm *exclusive_vm,
 				     u64 *size, u32 flags, uint32_t *handle,
 				     struct proxy_vmshm_object *payload);
+int panthor_gem_create_private_with_handle(struct drm_file *file,
+		struct drm_device *ddev, struct panthor_vm *exclusive_vm,
+		u64 *size, u32 flags, u32 *handle, u64 channel, u64 private_handle);
+
+static inline bool panthor_gem_is_private(const struct panthor_gem_object *bo)
+{
+	return bo && bo->rmm_private_handle;
+}
 
 static inline bool
 panthor_gem_is_vmshm_backed(const struct panthor_gem_object *bo)

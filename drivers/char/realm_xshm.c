@@ -19,6 +19,7 @@
 #include <linux/vmalloc.h>
 #include <linux/uaccess.h>
 #include <linux/realm_xshm.h>
+#include <linux/realm_gpu.h>
 #include <linux/client_vmshm.h>
 #include <linux/proxy_vmshm.h>
 #include <linux/vmshm_comm.h>
@@ -37,6 +38,7 @@ static bool notify_trace;
 module_param(notify_trace, bool, 0444);
 MODULE_PARM_DESC(notify_trace, "Record bounded physical-counter notification and receive timings");
 static bool notify_timing_supported;
+static bool resident_wake_enabled;
 static u64 trace_period_ticks, trace_window_ticks;
 #define REALM_XSHM_TRACE_MAX 65536U
 struct realm_xshm_trace_record {
@@ -466,6 +468,18 @@ static int realm_xshm_bind(struct realm_xshm_pool_state *pool, u64 grant, bool p
 	pool->provider = provider;
 	pool->payload_bound = payload;
 	pool->client = data.client_vmid;
+	if (provider && !resident_wake_enabled &&
+	    (registration.a3 & REALM_XSHM_CAP_RESIDENT_WAKE)) {
+		xshm_call(REALM_XSHM_RESIDENT_BIND, 1, &status);
+		resident_wake_enabled = status.a0 == 0;
+		pr_info("realm-xshm: provider resident wake enabled=%u status=%lu\n",
+			resident_wake_enabled, status.a0);
+		if (resident_wake_enabled &&
+		    (registration.a3 & REALM_XSHM_CAP_FAST_IRQ)) {
+			xshm_call(REALM_XSHM_FAST_IRQ_BIND, 1, &status);
+			pr_info("realm-xshm: provider fast IRQ status=%lu\n", status.a0);
+		}
+	}
 	pr_info("realm-xshm: bound grant=%llu channel=%llu client_endpoint=%u role=%s\n",
 		grant, data.channel, data.client_vmid, provider ? "proxy" : "client");
 	return 0;
@@ -485,7 +499,10 @@ err_payload:
 
 static int realm_xshm_unbind(struct realm_xshm_pool_state *pool, u64 grant)
 {
+	struct arm_smccc_1_2_regs status;
 	unsigned long flags;
+	unsigned int index;
+	bool provider_live = false;
 	int ret;
 
 	if (!pool->transport || grant != pool->transport_grant)
@@ -515,6 +532,24 @@ static int realm_xshm_unbind(struct realm_xshm_pool_state *pool, u64 grant)
 	spin_unlock_irqrestore(&event_lock, flags);
 	pool->payload_bound = false;
 	pool->client = 0;
+	if (pool->provider && resident_wake_enabled) {
+		xshm_call(REALM_XSHM_FAST_IRQ_STATS, 0, &status);
+		if (!status.a0)
+			pr_notice("XSHM_FAST_IRQ resumes=%lu enabled=%lu\n",
+				status.a1, status.a2);
+		xshm_call(REALM_XSHM_RESIDENT_STATS, 0, &status);
+		if (!status.a0)
+			pr_notice("XSHM_RESIDENT_WAKE direct=%lu host=%lu idle_rescues=%lu enabled=%lu\n",
+				status.a1, status.a2, status.a3, status.a4);
+		for (index = 0; index < ARRAY_SIZE(pools); index++)
+			if (pools[index].transport && pools[index].provider)
+				provider_live = true;
+		if (!provider_live) {
+			xshm_call(REALM_XSHM_RESIDENT_BIND, 0, &status);
+			if (!status.a0)
+				resident_wake_enabled = false;
+		}
+	}
 	return 0;
 }
 
@@ -683,13 +718,15 @@ static long realm_xshm_ioctl(struct file *file, unsigned int cmd,
 	/* An endpoint represents this Realm, not the calling process. */
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (cmd == REALM_GPU_CALL || cmd == REALM_GPU_ALLOC || cmd == REALM_GPU_CONTROL_ALLOC)
+		return realm_gpu_ioctl(cmd, arg);
 	if (cmd == REALM_XSHM_POOL)
 		return realm_xshm_pool_ioctl(arg);
 	if (cmd != REALM_XSHM_CALL)
 		return -ENOTTY;
 	if (copy_from_user(&call, (void __user *)arg, sizeof(call)))
 		return -EFAULT;
-	if (call.command > REALM_XSHM_NOTIFY_TIMED ||
+	if (call.command > REALM_XSHM_FAST_IRQ_STATS ||
 	    (call.command != REALM_XSHM_MEM_OFFER && call.size))
 		return -EINVAL;
 	input.a0 = SMC_RSI_OPENCCA_XSHM;

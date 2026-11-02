@@ -28,6 +28,10 @@ enum realm_xshm_command {
 	/* Acknowledge current events and arm atomically; recheck the queue after. */
 	REALM_XSHM_ACK_ARM,
 	REALM_XSHM_NOTIFY_TIMED,
+	REALM_XSHM_RESIDENT_BIND,
+	REALM_XSHM_RESIDENT_STATS,
+	REALM_XSHM_FAST_IRQ_BIND,
+	REALM_XSHM_FAST_IRQ_STATS,
 };
 
 /* Experimental RMM ABI; REGISTER capabilities describe supported operations.
@@ -54,6 +58,8 @@ struct realm_xshm_call {
 #define REALM_XSHM_CAP_EVENT_IRQ 16U
 #define REALM_XSHM_CAP_ACK_ARM 32U
 #define REALM_XSHM_CAP_NOTIFY_TIMING 64U
+#define REALM_XSHM_CAP_RESIDENT_WAKE 128U
+#define REALM_XSHM_CAP_FAST_IRQ 256U
 #define REALM_XSHM_IRQ_INTID 127U
 
 enum realm_xshm_pool_operation {
