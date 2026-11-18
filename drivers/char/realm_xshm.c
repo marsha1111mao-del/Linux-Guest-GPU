@@ -20,12 +20,9 @@
 #include <linux/uaccess.h>
 #include <linux/realm_xshm.h>
 #include <linux/realm_gpu.h>
-#include <linux/client_vmshm.h>
-#include <linux/proxy_vmshm.h>
 #include <linux/vmshm_comm.h>
 #include <asm/rsi.h>
 #include <asm/cacheflush.h>
-#include <asm/set_memory.h>
 
 /* Bounded service storage for this Realm lifetime. Partially converted pools
  * remain pinned; RMM revocation and GPU fences are separate obligations.
@@ -36,7 +33,9 @@ static DEFINE_SPINLOCK(event_lock);
 static bool event_irq_ready;
 static bool notify_trace;
 module_param(notify_trace, bool, 0444);
-MODULE_PARM_DESC(notify_trace, "Record bounded physical-counter notification and receive timings");
+MODULE_PARM_DESC(
+	notify_trace,
+	"Record bounded physical-counter notification and receive timings");
 static bool notify_timing_supported;
 static bool resident_wake_enabled;
 static u64 trace_period_ticks, trace_window_ticks;
@@ -70,7 +69,8 @@ static bool realm_xshm_trace_sample(u64 tick)
 	return tick % trace_period_ticks < trace_window_ticks;
 }
 
-static void realm_xshm_trace_record(const struct realm_xshm_trace_record *record)
+static void
+realm_xshm_trace_record(const struct realm_xshm_trace_record *record)
 {
 	unsigned long flags;
 
@@ -82,32 +82,22 @@ static void realm_xshm_trace_record(const struct realm_xshm_trace_record *record
 	spin_unlock_irqrestore(&trace_lock, flags);
 }
 
-void realm_xshm_trace_receive(u64 channel, u64 sequence, u32 type, u64 irq, u64 work)
+void realm_xshm_trace_receive(u64 channel, u64 sequence, u32 type, u64 irq,
+			      u64 work)
 {
 	struct realm_xshm_trace_record record = {
-		.kind = 2, .channel = channel, .sequence = sequence, .type = type,
+		.kind = 2,
+		.channel = channel,
+		.sequence = sequence,
+		.type = type,
 		.ticks = { irq, work, realm_xshm_counter() },
 	};
 
-	if (realm_xshm_trace_enabled() && realm_xshm_trace_sample(record.ticks[2]))
+	if (realm_xshm_trace_enabled() &&
+	    realm_xshm_trace_sample(record.ticks[2]))
 		realm_xshm_trace_record(&record);
 }
 EXPORT_SYMBOL_GPL(realm_xshm_trace_receive);
-
-void realm_xshm_trace_completion(u64 session, u64 cookie, u32 path, u32 kind,
-				const u64 ticks[5])
-{
-	struct realm_xshm_trace_record record = {
-		.kind = 3, .channel = session, .sequence = cookie,
-		.type = path, .flags = kind,
-	};
-
-	if (!realm_xshm_trace_enabled())
-		return;
-	memcpy(record.ticks, ticks, sizeof(record.ticks));
-	realm_xshm_trace_record(&record);
-}
-EXPORT_SYMBOL_GPL(realm_xshm_trace_completion);
 
 static int realm_xshm_trace_show(struct seq_file *stream, void *data)
 {
@@ -120,18 +110,24 @@ static int realm_xshm_trace_show(struct seq_file *stream, void *data)
 	count = trace_count;
 	dropped = trace_dropped;
 	spin_unlock_irqrestore(&trace_lock, flags);
-	seq_printf(stream, "XSHM_TRACE clock=cntpct freq=%llu supported=%u count=%u dropped=%llu period=%llu window=%llu\n",
-		   read_sysreg(cntfrq_el0), notify_timing_supported, count, dropped,
-		   trace_period_ticks, trace_window_ticks);
-	seq_puts(stream, "kind channel sequence type flags status tick0 tick1 tick2 tick3 tick4\n");
+	seq_printf(
+		stream,
+		"XSHM_TRACE clock=cntpct freq=%llu supported=%u count=%u dropped=%llu period=%llu window=%llu\n",
+		read_sysreg(cntfrq_el0), notify_timing_supported, count,
+		dropped, trace_period_ticks, trace_window_ticks);
+	seq_puts(
+		stream,
+		"kind channel sequence type flags status tick0 tick1 tick2 tick3 tick4\n");
 	for (index = 0; index < count; index++) {
 		spin_lock_irqsave(&trace_lock, flags);
 		record = trace_records[index];
 		spin_unlock_irqrestore(&trace_lock, flags);
-		seq_printf(stream, "%u %llu %llu %u %u %d %llu %llu %llu %llu %llu\n",
-			record.kind, record.channel, record.sequence, record.type,
-			record.flags, record.status, record.ticks[0], record.ticks[1],
-			record.ticks[2], record.ticks[3], record.ticks[4]);
+		seq_printf(stream,
+			   "%u %llu %llu %u %u %d %llu %llu %llu %llu %llu\n",
+			   record.kind, record.channel, record.sequence,
+			   record.type, record.flags, record.status,
+			   record.ticks[0], record.ticks[1], record.ticks[2],
+			   record.ticks[3], record.ticks[4]);
 	}
 	return 0;
 }
@@ -142,16 +138,12 @@ struct realm_xshm_pool_state {
 	bool target;
 	bool ready;
 	u64 grant;
-	/* Queue pages stay WB; GPU payload pages have one WC kernel alias. */
-	void *payload;
 	struct platform_device *transport;
 	u64 transport_grant;
 	u64 channel;
 	void (*receive)(void *);
 	void *receive_data;
 	bool provider;
-	bool payload_bound;
-	u32 client;
 };
 static struct realm_xshm_pool_state pools[REALM_XSHM_MAX_POOLS];
 
@@ -176,42 +168,6 @@ static struct realm_xshm_pool_state *realm_xshm_find_pool(u64 ipa)
 	return found ?: ERR_PTR(-ENXIO);
 }
 
-static void *realm_xshm_pool_address(struct realm_xshm_pool_state *pool, u64 offset)
-{
-	if (offset >= SZ_1M)
-		return pool->payload + offset - SZ_1M;
-	return page_address(pool->pages) + offset;
-}
-
-static int realm_xshm_prepare_payload(struct realm_xshm_pool_state *pool)
-{
-	unsigned long start;
-	size_t size;
-	int ret;
-
-	if (pool->size <= SZ_1M)
-		return 0;
-	/* Realm linear maps use page entries. The initial WB zeroing was
-	 * already cleaned to PoC before any target DATA pages were replaced.
-	 * Remove the WB alias before installing WC, matching the GPU BO mmap
-	 * attributes without making private pages shared with the Host.
-	 */
-	if (!can_set_direct_map())
-		return -EOPNOTSUPP;
-	start = (unsigned long)page_address(pool->pages) + SZ_1M;
-	size = pool->size - SZ_1M;
-	ret = set_memory_valid(start, size >> PAGE_SHIFT, 0);
-	if (ret)
-		return ret;
-	pool->payload = dma_common_contiguous_remap(pool->pages + SZ_1M / PAGE_SIZE,
-				 size, pgprot_writecombine(PAGE_KERNEL),
-				 __builtin_return_address(0));
-	/* A failed remap leaves this bounded allocation pinned and unusable;
-	 * it must never return to the allocator with an invalid linear map.
-	 */
-	return pool->payload ? 0 : -ENOMEM;
-}
-
 static void xshm_call(u64 command, u64 id, struct arm_smccc_1_2_regs *output)
 {
 	struct arm_smccc_1_2_regs input = {};
@@ -226,7 +182,10 @@ static void realm_xshm_notify(u64 channel, u32 type, u64 sequence)
 {
 	struct arm_smccc_1_2_regs output;
 	struct realm_xshm_trace_record record = {
-		.kind = 1, .channel = channel, .sequence = sequence, .type = type,
+		.kind = 1,
+		.channel = channel,
+		.sequence = sequence,
+		.type = type,
 	};
 	bool trace = realm_xshm_trace_enabled();
 
@@ -238,7 +197,8 @@ static void realm_xshm_notify(u64 channel, u32 type, u64 sequence)
 		trace = realm_xshm_trace_sample(record.ticks[0]);
 	}
 	xshm_call(trace && notify_timing_supported ? REALM_XSHM_NOTIFY_TIMED :
-		  REALM_XSHM_NOTIFY, channel, &output);
+						     REALM_XSHM_NOTIFY,
+		  channel, &output);
 	if (trace) {
 		record.ticks[1] = realm_xshm_counter();
 		record.status = output.a0;
@@ -255,16 +215,17 @@ static void realm_xshm_notify(u64 channel, u32 type, u64 sequence)
 		realm_xshm_trace_record(&record);
 	}
 	if (output.a0)
-		pr_warn_ratelimited("realm-xshm: notify channel=%llu status=%lu\n",
-				    channel, output.a0);
+		pr_warn_ratelimited(
+			"realm-xshm: notify channel=%llu status=%lu\n", channel,
+			output.a0);
 }
-
 
 /* IRQ handling never takes pool_lock: transport removal holds it while
  * unsubscribing and cancelling RX work. Pools themselves persist for the
  * Realm lifetime; event_lock protects channel/callback publication.
  */
-static int realm_xshm_subscribe(u64 channel, void (*receive)(void *), void *data)
+static int realm_xshm_subscribe(u64 channel, void (*receive)(void *),
+				void *data)
 {
 	struct arm_smccc_1_2_regs output;
 	unsigned long flags;
@@ -345,14 +306,17 @@ static int __init realm_xshm_irq_init(void)
 {
 	struct arm_smccc_1_2_regs output;
 	struct irq_fwspec spec = { .param_count = 3,
-		.param = { GIC_SPI, REALM_XSHM_IRQ_INTID - 32, IRQ_TYPE_EDGE_RISING } };
+				   .param = { GIC_SPI,
+					      REALM_XSHM_IRQ_INTID - 32,
+					      IRQ_TYPE_EDGE_RISING } };
 	struct device_node *node;
 	unsigned int irq;
 	int ret;
 
 	xshm_call(REALM_XSHM_REGISTER, 0, &output);
 	if (!output.a0)
-		notify_timing_supported = !!(output.a3 & REALM_XSHM_CAP_NOTIFY_TIMING);
+		notify_timing_supported =
+			!!(output.a3 & REALM_XSHM_CAP_NOTIFY_TIMING);
 	if (output.a0 || !(output.a3 & REALM_XSHM_CAP_EVENT_IRQ))
 		return 0;
 	if (!(output.a3 & REALM_XSHM_CAP_ACK_ARM))
@@ -389,17 +353,22 @@ err_mapping:
 /* Called under pool_lock. Sharing policy and peer identifiers come from RMM,
  * not from userspace, device tree, VMID parameters or an untrusted header.
  */
-static int realm_xshm_bind(struct realm_xshm_pool_state *pool, u64 grant, bool payload)
+static int realm_xshm_bind(struct realm_xshm_pool_state *pool, u64 grant)
 {
 	struct arm_smccc_1_2_regs registration, identity, status;
 	struct realm_xshm_transport data = {
-		.notify = realm_xshm_notify, .subscribe = realm_xshm_subscribe,
-		.unsubscribe = realm_xshm_unsubscribe, .arm = realm_xshm_arm,
+		.notify = realm_xshm_notify,
+		.subscribe = realm_xshm_subscribe,
+		.unsubscribe = realm_xshm_unsubscribe,
+		.arm = realm_xshm_arm,
 	};
 	struct resource resource = { .flags = IORESOURCE_MEM };
 	struct platform_device_info info = {
-		.id = PLATFORM_DEVID_AUTO, .res = &resource, .num_res = 1,
-		.data = &data, .size_data = sizeof(data),
+		.id = PLATFORM_DEVID_AUTO,
+		.res = &resource,
+		.num_res = 1,
+		.data = &data,
+		.size_data = sizeof(data),
 	};
 	struct platform_device *pdev;
 	unsigned long flags;
@@ -411,22 +380,21 @@ static int realm_xshm_bind(struct realm_xshm_pool_state *pool, u64 grant, bool p
 	if (!grant || pool->size < SZ_1M)
 		return -EINVAL;
 	xshm_call(REALM_XSHM_REGISTER, 0, &registration);
-	if (registration.a0 || !(registration.a3 & REALM_XSHM_CAP_MEMORY_IDENTITY))
+	if (registration.a0 ||
+	    !(registration.a3 & REALM_XSHM_CAP_MEMORY_IDENTITY))
 		return -EOPNOTSUPP;
 	xshm_call(REALM_XSHM_MEM_DESCRIBE, grant, &identity);
 	if (identity.a0 || identity.a4 != page_to_phys(pool->pages) ||
-	    !identity.a1 || !identity.a2 || !identity.a3 || identity.a3 > U32_MAX)
+	    !identity.a1 || !identity.a2 || !identity.a3 ||
+	    identity.a3 > U32_MAX)
 		return -EPERM;
 	provider = identity.a2 == registration.a2;
 	if ((provider && pool->target) || (!provider && !pool->target) ||
-	    (!provider && (identity.a3 != registration.a2 || grant != pool->grant)))
+	    (!provider &&
+	     (identity.a3 != registration.a2 || grant != pool->grant)))
 		return -EPERM;
 	if ((provider && !IS_ENABLED(CONFIG_PROXY_VMSHM_COMM)) ||
 	    (!provider && !IS_ENABLED(CONFIG_CLIENT_VMSHM_COMM)))
-		return -EOPNOTSUPP;
-	if (payload && (pool->size <= SZ_1M + SZ_2M || !pool->payload ||
-		(provider && !IS_ENABLED(CONFIG_PROXY_VMSHM_MANAGER)) ||
-		(!provider && !IS_ENABLED(CONFIG_CLIENT_VMSHM_MANAGER))))
 		return -EOPNOTSUPP;
 	xshm_call(REALM_XSHM_MEM_STATUS, grant, &status);
 	if (status.a0 || status.a2 != REALM_XSHM_MEMORY_ACTIVE ||
@@ -436,19 +404,6 @@ static int realm_xshm_bind(struct realm_xshm_pool_state *pool, u64 grant, bool p
 	data.client_vmid = identity.a3;
 	resource.start = identity.a4;
 	resource.end = resource.start + SZ_1M - 1;
-	if (payload) {
-		phys_addr_t gpa = resource.start + SZ_1M;
-		size_t size = pool->size - SZ_1M;
-
-		if (provider)
-			ret = proxy_vmshm_manager_register_domain(data.client_vmid,
-						pool->payload, gpa, size);
-		else
-			ret = client_vmshm_manager_bind(pool->payload, gpa, size,
-						data.client_vmid);
-		if (ret)
-			return ret;
-	}
 	info.name = provider ? "proxy_comm_vmshm" : "client_comm_vmshm";
 	spin_lock_irqsave(&event_lock, flags);
 	pool->channel = data.channel;
@@ -456,18 +411,16 @@ static int realm_xshm_bind(struct realm_xshm_pool_state *pool, u64 grant, bool p
 	pdev = platform_device_register_full(&info);
 	if (IS_ERR(pdev)) {
 		ret = PTR_ERR(pdev);
-		goto err_payload;
+		goto err_channel;
 	}
 	if (!pdev->dev.driver) {
 		platform_device_unregister(pdev);
 		ret = -ENODEV;
-		goto err_payload;
+		goto err_channel;
 	}
 	pool->transport = pdev;
 	pool->transport_grant = grant;
 	pool->provider = provider;
-	pool->payload_bound = payload;
-	pool->client = data.client_vmid;
 	if (provider && !resident_wake_enabled &&
 	    (registration.a3 & REALM_XSHM_CAP_RESIDENT_WAKE)) {
 		xshm_call(REALM_XSHM_RESIDENT_BIND, 1, &status);
@@ -477,23 +430,18 @@ static int realm_xshm_bind(struct realm_xshm_pool_state *pool, u64 grant, bool p
 		if (resident_wake_enabled &&
 		    (registration.a3 & REALM_XSHM_CAP_FAST_IRQ)) {
 			xshm_call(REALM_XSHM_FAST_IRQ_BIND, 1, &status);
-			pr_info("realm-xshm: provider fast IRQ status=%lu\n", status.a0);
+			pr_info("realm-xshm: provider fast IRQ status=%lu\n",
+				status.a0);
 		}
 	}
 	pr_info("realm-xshm: bound grant=%llu channel=%llu client_endpoint=%u role=%s\n",
-		grant, data.channel, data.client_vmid, provider ? "proxy" : "client");
+		grant, data.channel, data.client_vmid,
+		provider ? "proxy" : "client");
 	return 0;
-err_payload:
+err_channel:
 	spin_lock_irqsave(&event_lock, flags);
 	pool->channel = 0;
 	spin_unlock_irqrestore(&event_lock, flags);
-	if (payload) {
-		if (provider)
-			WARN_ON(proxy_vmshm_manager_unregister_domain(data.client_vmid,
-							       pool->payload));
-		else
-			client_vmshm_manager_unbind(pool->payload);
-	}
 	return ret;
 }
 
@@ -508,38 +456,24 @@ static int realm_xshm_unbind(struct realm_xshm_pool_state *pool, u64 grant)
 	if (!pool->transport || grant != pool->transport_grant)
 		return -ENOENT;
 	ret = pool->provider ? proxy_comm_vmshm_quiesce(&pool->transport->dev) :
-		client_comm_vmshm_quiesce(&pool->transport->dev);
+			       client_comm_vmshm_quiesce(&pool->transport->dev);
 	if (ret)
 		return ret;
-	if (pool->payload_bound) {
-		if (pool->provider) {
-			ret = proxy_vmshm_manager_unregister_domain(pool->client,
-							   pool->payload);
-			/* Keep the queue quiesced until all unpublished/pinned
-			 * objects have drained; never revive or release its pages.
-			 */
-			if (ret)
-				return ret;
-		} else {
-			client_vmshm_manager_unbind(pool->payload);
-		}
-	}
 	platform_device_unregister(pool->transport);
 	pool->transport = NULL;
 	pool->transport_grant = 0;
 	spin_lock_irqsave(&event_lock, flags);
 	pool->channel = 0;
 	spin_unlock_irqrestore(&event_lock, flags);
-	pool->payload_bound = false;
-	pool->client = 0;
 	if (pool->provider && resident_wake_enabled) {
 		xshm_call(REALM_XSHM_FAST_IRQ_STATS, 0, &status);
 		if (!status.a0)
 			pr_notice("XSHM_FAST_IRQ resumes=%lu enabled=%lu\n",
-				status.a1, status.a2);
+				  status.a1, status.a2);
 		xshm_call(REALM_XSHM_RESIDENT_STATS, 0, &status);
 		if (!status.a0)
-			pr_notice("XSHM_RESIDENT_WAKE direct=%lu host=%lu idle_rescues=%lu enabled=%lu\n",
+			pr_notice(
+				"XSHM_RESIDENT_WAKE direct=%lu host=%lu idle_rescues=%lu enabled=%lu\n",
 				status.a1, status.a2, status.a3, status.a4);
 		for (index = 0; index < ARRAY_SIZE(pools); index++)
 			if (pools[index].transport && pools[index].provider)
@@ -564,7 +498,7 @@ static long realm_xshm_pool_ioctl(unsigned long arg)
 
 	if (copy_from_user(&request, (void __user *)arg, sizeof(request)))
 		return -EFAULT;
-	if (request.operation > REALM_XSHM_POOL_BIND_GPU)
+	if (request.operation > REALM_XSHM_POOL_UNBIND)
 		return -EINVAL;
 	mutex_lock(&pool_lock);
 	if (request.operation <= REALM_XSHM_POOL_TARGET) {
@@ -581,8 +515,8 @@ static long realm_xshm_pool_ioctl(unsigned long arg)
 			ret = -EINVAL;
 			goto out;
 		}
-		pool->pages = dma_alloc_from_contiguous(NULL,
-				request.size >> PAGE_SHIFT, 0, false);
+		pool->pages = dma_alloc_from_contiguous(
+			NULL, request.size >> PAGE_SHIFT, 0, false);
 		if (!pool->pages) {
 			ret = -ENOMEM;
 			goto out;
@@ -594,11 +528,12 @@ static long realm_xshm_pool_ioctl(unsigned long arg)
 		memset(address, 0, pool->size);
 		/* Flush before the old target PA can be released/reused by Host. */
 		dcache_clean_inval_poc((unsigned long)address,
-				      (unsigned long)address + pool->size);
+				       (unsigned long)address + pool->size);
 		if (pool->target) {
 			phys_addr_t ipa;
 
-			ret = rsi_set_memory_range_shared(base, base + pool->size);
+			ret = rsi_set_memory_range_shared(base,
+							  base + pool->size);
 			if (ret)
 				goto out;
 			/* A 4 KiB RAM request forces a protected L3 table in each
@@ -606,31 +541,31 @@ static long realm_xshm_pool_ioctl(unsigned long arg)
 			 */
 			ipa = base;
 			while (ipa < base + pool->size) {
-				ret = rsi_set_memory_range_protected(ipa, ipa + PAGE_SIZE);
+				ret = rsi_set_memory_range_protected(
+					ipa, ipa + PAGE_SIZE);
 				if (ret)
 					goto out;
 				ipa = ALIGN(ipa + PAGE_SIZE, SZ_2M);
 			}
-			ret = rsi_set_memory_range_protected(base, base + pool->size);
+			ret = rsi_set_memory_range_protected(base,
+							     base + pool->size);
 			if (ret)
 				goto out;
 		}
-		ret = realm_xshm_prepare_payload(pool);
-		if (ret)
-			goto out;
 		pool->ready = true;
 	} else {
 		u64 selector = request.ipa;
 
-		if (!selector && (request.operation == REALM_XSHM_POOL_BIND ||
-				  request.operation == REALM_XSHM_POOL_BIND_GPU)) {
+		if (!selector && request.operation == REALM_XSHM_POOL_BIND) {
 			struct arm_smccc_1_2_regs identity;
 
-			xshm_call(REALM_XSHM_MEM_DESCRIBE, request.grant, &identity);
+			xshm_call(REALM_XSHM_MEM_DESCRIBE, request.grant,
+				  &identity);
 			/* Preserve ENXIO for callers without any prepared pool. */
 			if (!identity.a0)
 				selector = identity.a4;
-		} else if (!selector && request.operation == REALM_XSHM_POOL_UNBIND) {
+		} else if (!selector &&
+			   request.operation == REALM_XSHM_POOL_UNBIND) {
 			for (i = 0; i < ARRAY_SIZE(pools); i++)
 				if (pools[i].transport &&
 				    pools[i].transport_grant == request.grant) {
@@ -648,10 +583,8 @@ static long realm_xshm_pool_ioctl(unsigned long arg)
 			goto out;
 		}
 	}
-	if (request.operation == REALM_XSHM_POOL_BIND ||
-	    request.operation == REALM_XSHM_POOL_BIND_GPU) {
-		ret = realm_xshm_bind(pool, request.grant,
-				       request.operation == REALM_XSHM_POOL_BIND_GPU);
+	if (request.operation == REALM_XSHM_POOL_BIND) {
+		ret = realm_xshm_bind(pool, request.grant);
 		if (ret)
 			goto out;
 	} else if (request.operation == REALM_XSHM_POOL_UNBIND) {
@@ -663,7 +596,6 @@ static long realm_xshm_pool_ioctl(unsigned long arg)
 	request.size = pool->size;
 	if (request.operation == REALM_XSHM_POOL_INFO ||
 	    request.operation == REALM_XSHM_POOL_BIND ||
-	    request.operation == REALM_XSHM_POOL_BIND_GPU ||
 	    request.operation == REALM_XSHM_POOL_UNBIND)
 		request.grant = pool->transport_grant;
 	if (request.operation == REALM_XSHM_POOL_READ ||
@@ -694,7 +626,7 @@ static long realm_xshm_pool_ioctl(unsigned long arg)
 				goto out;
 			}
 		}
-		address = realm_xshm_pool_address(pool, request.offset);
+		address = page_address(pool->pages) + request.offset;
 		if (request.operation == REALM_XSHM_POOL_WRITE)
 			WRITE_ONCE(*(u64 *)address, request.value);
 		else
@@ -718,7 +650,8 @@ static long realm_xshm_ioctl(struct file *file, unsigned int cmd,
 	/* An endpoint represents this Realm, not the calling process. */
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (cmd == REALM_GPU_CALL || cmd == REALM_GPU_ALLOC || cmd == REALM_GPU_CONTROL_ALLOC)
+	if (cmd == REALM_GPU_CALL || cmd == REALM_GPU_ALLOC ||
+	    cmd == REALM_GPU_CONTROL_ALLOC)
 		return realm_gpu_ioctl(cmd, arg);
 	if (cmd == REALM_XSHM_POOL)
 		return realm_xshm_pool_ioctl(arg);
@@ -741,7 +674,8 @@ static long realm_xshm_ioctl(struct file *file, unsigned int cmd,
 		if (!bound->transport)
 			continue;
 		if (call.command == REALM_XSHM_UNREGISTER ||
-		    (call.command == REALM_XSHM_CLOSE && call.id == bound->channel) ||
+		    (call.command == REALM_XSHM_CLOSE &&
+		     call.id == bound->channel) ||
 		    (call.command == REALM_XSHM_MEM_ATTACH &&
 		     call.sequence == page_to_phys(bound->pages)) ||
 		    ((call.command == REALM_XSHM_MEM_DETACH ||
@@ -816,7 +750,8 @@ static int __init realm_xshm_init(void)
 		trace_window_ticks = read_sysreg(cntfrq_el0) / 500;
 		if (!trace_window_ticks)
 			return -EINVAL;
-		trace_records = vzalloc(array_size(REALM_XSHM_TRACE_MAX, sizeof(*trace_records)));
+		trace_records = vzalloc(array_size(REALM_XSHM_TRACE_MAX,
+						   sizeof(*trace_records)));
 		if (!trace_records)
 			return -ENOMEM;
 		directory = debugfs_create_dir("realm_xshm", NULL);
@@ -824,8 +759,9 @@ static int __init realm_xshm_init(void)
 			ret = PTR_ERR(directory);
 			goto out_free_trace;
 		}
-		trace_file = debugfs_create_file("notify_trace", 0400, directory,
-						NULL, &realm_xshm_trace_fops);
+		trace_file = debugfs_create_file("notify_trace", 0400,
+						 directory, NULL,
+						 &realm_xshm_trace_fops);
 		if (IS_ERR(trace_file)) {
 			ret = PTR_ERR(trace_file);
 			goto out_remove_trace;

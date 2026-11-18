@@ -28,18 +28,17 @@
 #include <linux/spinlock.h>
 #include <linux/vmshm_comm.h>
 #include <linux/vmshm_comm_protocol.h>
-#include <linux/vmshm_manager.h>
 #include <linux/workqueue.h>
 
-#define CLIENT_COMM_VMSHM_NAME		"client_comm_vmshm"
-#define CLIENT_COMM_VMSHM_RPC_MIN_TIMEOUT_MS	100
-#define CLIENT_COMM_VMSHM_RPC_DEFAULT_TIMEOUT_MS	10000
-#define CLIENT_COMM_VMSHM_RPC_MAX_TIMEOUT_MS	60000
-#define CLIENT_COMM_VMSHM_PERF_RTT_ITERS	1000
-#define CLIENT_COMM_VMSHM_PERF_BURST_ITERS	1024
-#define CLIENT_COMM_VMSHM_PERF_BURST_DEPTH	64
-#define CLIENT_COMM_VMSHM_RPC_STATS_MAX		64
-
+#define CLIENT_COMM_VMSHM_NAME "client_comm_vmshm"
+#define CLIENT_COMM_VMSHM_RPC_MIN_TIMEOUT_MS 100
+#define CLIENT_COMM_VMSHM_RPC_DEFAULT_TIMEOUT_MS 10000
+#define CLIENT_COMM_VMSHM_RPC_MAX_TIMEOUT_MS 60000
+#define CLIENT_COMM_VMSHM_PERF_RTT_ITERS 1000
+#define CLIENT_COMM_VMSHM_PERF_BURST_ITERS 1024
+#define CLIENT_COMM_VMSHM_PERF_BURST_DEPTH 64
+#define CLIENT_COMM_VMSHM_RPC_STATS_MAX 64
+#define CLIENT_COMM_VMSHM_RX_WORK_BUDGET 256
 
 struct client_comm_vmshm_dev {
 	void *base;
@@ -154,71 +153,37 @@ static const char *client_comm_vmshm_req_name(u32 type)
 		return "PERF_NOOP";
 	case VMSHM_COMM_PERF_REPORT_REQ:
 		return "PERF_REPORT";
-	case VMSHM_MANAGER_MSG_GET_OBJECT_REQ:
-		return "MANAGER_GET_OBJECT";
 	case PANTHOR_VMSHM_MSG_OPEN_SESSION_REQ:
 		return "OPEN_SESSION";
 	case PANTHOR_VMSHM_MSG_CLOSE_SESSION_REQ:
 		return "CLOSE_SESSION";
 	case PANTHOR_VMSHM_MSG_DEV_QUERY_REQ:
 		return "DEV_QUERY";
-	case PANTHOR_VMSHM_MSG_VM_CREATE_REQ:
-		return "VM_CREATE";
+	case PANTHOR_VMSHM_MSG_VM_IMPORT_REQ:
+		return "VM_IMPORT";
 	case PANTHOR_VMSHM_MSG_VM_DESTROY_REQ:
 		return "VM_DESTROY";
-	case PANTHOR_VMSHM_MSG_VM_BIND_REQ:
-		return "VM_BIND";
+	case PANTHOR_VMSHM_MSG_VM_SYNC_REQ:
+		return "VM_SYNC";
 	case PANTHOR_VMSHM_MSG_VM_GET_STATE_REQ:
 		return "VM_GET_STATE";
-	case PANTHOR_VMSHM_MSG_BO_CREATE_REQ:
-		return "BO_CREATE";
+	case PANTHOR_VMSHM_MSG_BO_IMPORT_REQ:
+		return "BO_IMPORT";
 	case PANTHOR_VMSHM_MSG_BO_DESTROY_REQ:
 		return "BO_DESTROY";
-	case PANTHOR_VMSHM_MSG_SNAPSHOT_RETIRE_REQ:
-		return "SNAPSHOT_RETIRE";
-	case PANTHOR_VMSHM_MSG_TRANSFER_CAPTURE_REQ:
-		return "TRANSFER_CAPTURE";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_SNAPSHOT_REQ:
-		return "SYNCOBJ_SNAPSHOT";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_CREATE_REQ:
-		return "SYNCOBJ_CREATE";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_DESTROY_REQ:
-		return "SYNCOBJ_DESTROY";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_WAIT_REQ:
-		return "SYNCOBJ_WAIT";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_TRANSFER_REQ:
-		return "SYNCOBJ_TRANSFER";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_TIMELINE_WAIT_REQ:
-		return "SYNCOBJ_TIMELINE_WAIT";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_RESET_REQ:
-		return "SYNCOBJ_RESET";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_SIGNAL_REQ:
-		return "SYNCOBJ_SIGNAL";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_TIMELINE_SIGNAL_REQ:
-		return "SYNCOBJ_TIMELINE_SIGNAL";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_QUERY_REQ:
-		return "SYNCOBJ_QUERY";
 	case PANTHOR_VMSHM_MSG_GROUP_CREATE_REQ:
 		return "GROUP_CREATE";
 	case PANTHOR_VMSHM_MSG_GROUP_DESTROY_REQ:
 		return "GROUP_DESTROY";
-	case PANTHOR_VMSHM_MSG_GROUP_GET_STATE_REQ:
-		return "GROUP_GET_STATE";
-	case PANTHOR_VMSHM_MSG_TILER_HEAP_CREATE_REQ:
-		return "TILER_HEAP_CREATE";
-	case PANTHOR_VMSHM_MSG_TILER_HEAP_DESTROY_REQ:
-		return "TILER_HEAP_DESTROY";
-	case PANTHOR_VMSHM_MSG_PLAN_REGISTER_REQ:
-		return "PLAN_REGISTER";
-	case PANTHOR_VMSHM_MSG_PLAN_EXEC_REQ:
-		return "PLAN_EXEC";
+	case PANTHOR_VMSHM_MSG_RMM_TASK_REQ:
+		return "RMM_TASK";
 	default:
 		return "UNKNOWN";
 	}
 }
 
-static void
-client_comm_vmshm_rpc_stats_record(const struct client_comm_vmshm_rpc_sample *sample)
+static void client_comm_vmshm_rpc_stats_record(
+	const struct client_comm_vmshm_rpc_sample *sample)
 {
 	struct client_comm_vmshm_rpc_stat *stat = NULL;
 	unsigned long flags;
@@ -230,7 +195,8 @@ client_comm_vmshm_rpc_stats_record(const struct client_comm_vmshm_rpc_sample *sa
 	spin_lock_irqsave(&client_comm_vmshm_rpc_stats_lock, flags);
 	for (i = 0; i < ARRAY_SIZE(client_comm_vmshm_rpc_stats); i++) {
 		if (client_comm_vmshm_rpc_stats[i].valid &&
-		    client_comm_vmshm_rpc_stats[i].req_type == sample->req_type) {
+		    client_comm_vmshm_rpc_stats[i].req_type ==
+			    sample->req_type) {
 			stat = &client_comm_vmshm_rpc_stats[i];
 			break;
 		}
@@ -277,8 +243,7 @@ client_comm_vmshm_rpc_stats_record(const struct client_comm_vmshm_rpc_sample *sa
 	spin_unlock_irqrestore(&client_comm_vmshm_rpc_stats_lock, flags);
 }
 
-static void
-client_comm_vmshm_rpc_stats_dump_snapshot(
+static void client_comm_vmshm_rpc_stats_dump_snapshot(
 	const struct client_comm_vmshm_rpc_stat *snapshot, u32 count,
 	const char *reason)
 {
@@ -301,14 +266,13 @@ client_comm_vmshm_rpc_stats_dump_snapshot(
 		avg_poll_recv = div64_u64(stat->poll_recv_ns, stat->calls);
 
 		pr_info("client_comm_vmshm: [MZH][CLIENT_COMM_RPC_STATS] op=%s type=0x%x calls=%llu errors=%llu timeouts=%llu total_ns=%llu avg_ns=%llu max_ns=%llu lock_wait_avg_ns=%llu lock_wait_max_ns=%llu send_avg_ns=%llu send_max_ns=%llu wait_avg_ns=%llu wait_max_ns=%llu poll_recv_avg_ns=%llu poll_recv_max_ns=%llu poll_sleeps=%llu queue_avg_ns=%llu notify_avg_ns=%llu reply_poll_avg_ns=%llu arm_avg_ns=%llu completion_wait_avg_ns=%llu\n",
-			client_comm_vmshm_req_name(stat->req_type), stat->req_type,
-			stat->calls, stat->errors, stat->timeouts,
-			stat->total_ns, avg_total, stat->total_max_ns,
-			avg_lock, stat->lock_wait_max_ns,
-			avg_send, stat->send_max_ns,
-			avg_wait, stat->wait_max_ns,
-			avg_poll_recv, stat->poll_recv_max_ns,
-			stat->poll_sleeps,
+			client_comm_vmshm_req_name(stat->req_type),
+			stat->req_type, stat->calls, stat->errors,
+			stat->timeouts, stat->total_ns, avg_total,
+			stat->total_max_ns, avg_lock, stat->lock_wait_max_ns,
+			avg_send, stat->send_max_ns, avg_wait,
+			stat->wait_max_ns, avg_poll_recv,
+			stat->poll_recv_max_ns, stat->poll_sleeps,
 			div64_u64(stat->queue_ns, stat->calls),
 			div64_u64(stat->notify_ns, stat->calls),
 			div64_u64(stat->reply_poll_ns, stat->calls),
@@ -392,13 +356,16 @@ MODULE_PARM_DESC(rpc_stats,
 static bool client_comm_vmshm_concurrent_rpc;
 static unsigned int client_comm_vmshm_realm_poll_us;
 module_param_named(realm_poll_us, client_comm_vmshm_realm_poll_us, uint, 0444);
-MODULE_PARM_DESC(realm_poll_us,
-		 "Bounded Realm RPC caller response polling, 0 disables, max 1000 us");
+MODULE_PARM_DESC(
+	realm_poll_us,
+	"Bounded Realm RPC caller response polling, 0 disables, max 1000 us");
 static atomic_t client_comm_vmshm_rpc_active = ATOMIC_INIT(0);
 static atomic_t client_comm_vmshm_rpc_peak = ATOMIC_INIT(0);
-module_param_named(concurrent_rpc, client_comm_vmshm_concurrent_rpc, bool, 0400);
-MODULE_PARM_DESC(concurrent_rpc,
-		 "Allow concurrent in-flight IRQ RPCs (experimental, default off)");
+module_param_named(concurrent_rpc, client_comm_vmshm_concurrent_rpc, bool,
+		   0400);
+MODULE_PARM_DESC(
+	concurrent_rpc,
+	"Allow concurrent in-flight IRQ RPCs (experimental, default off)");
 
 static int
 client_comm_vmshm_rpc_timeout_param_set(const char *val,
@@ -435,8 +402,9 @@ static const struct kernel_param_ops client_comm_vmshm_rpc_timeout_param_ops = {
 
 module_param_cb(rpc_timeout_ms, &client_comm_vmshm_rpc_timeout_param_ops,
 		&client_comm_vmshm_rpc_timeout_ms, 0644);
-MODULE_PARM_DESC(rpc_timeout_ms,
-		 "Client vmshm RPC response timeout in milliseconds (100..60000)");
+MODULE_PARM_DESC(
+	rpc_timeout_ms,
+	"Client vmshm RPC response timeout in milliseconds (100..60000)");
 
 static unsigned int client_comm_vmshm_rpc_timeout(void)
 {
@@ -454,8 +422,8 @@ static bool client_comm_vmshm_range_valid(struct client_comm_vmshm_dev *d,
 	return size <= d->size - offset;
 }
 
-static void *client_comm_vmshm_ptr(struct client_comm_vmshm_dev *d,
-				   u32 offset, u32 size)
+static void *client_comm_vmshm_ptr(struct client_comm_vmshm_dev *d, u32 offset,
+				   u32 size)
 {
 	if (!client_comm_vmshm_range_valid(d, offset, size))
 		return NULL;
@@ -476,8 +444,9 @@ static struct proxy_comm_vmshm_desc *
 client_comm_vmshm_descs(struct client_comm_vmshm_dev *d,
 			struct proxy_comm_vmshm_queue_object *q)
 {
-	return client_comm_vmshm_ptr(d, q->desc_off,
-				     q->queue_size * sizeof(struct proxy_comm_vmshm_desc));
+	return client_comm_vmshm_ptr(
+		d, q->desc_off,
+		q->queue_size * sizeof(struct proxy_comm_vmshm_desc));
 }
 
 static struct proxy_comm_vmshm_avail_ring *
@@ -513,18 +482,19 @@ static int client_comm_vmshm_validate_layout(struct client_comm_vmshm_dev *d)
 	    h->version != PROXY_COMM_VMSHM_VERSION ||
 	    h->header_size != sizeof(*h) ||
 	    h->queue_count != PROXY_COMM_VMSHM_MAX_QUEUES ||
-	    h->total_size > d->size ||
-	    h->object_count > h->object_capacity ||
+	    h->total_size > d->size || h->object_count > h->object_capacity ||
 	    h->object_capacity > PROXY_COMM_VMSHM_MAX_OBJECTS)
 		return -EINVAL;
-	table_size = h->object_capacity * sizeof(struct proxy_comm_vmshm_object);
-	if (!client_comm_vmshm_range_valid(d, h->object_table_off, table_size) ||
+	table_size =
+		h->object_capacity * sizeof(struct proxy_comm_vmshm_object);
+	if (!client_comm_vmshm_range_valid(d, h->object_table_off,
+					   table_size) ||
 	    !client_comm_vmshm_range_valid(d, h->heap_base_off, h->heap_size))
 		return -EINVAL;
 	for (i = 0; i < PROXY_COMM_VMSHM_MAX_QUEUES; i++) {
 		struct proxy_comm_vmshm_queue_object *q = &d->queues[i];
 		void *shared = client_comm_vmshm_ptr(d, h->queues[i].queue_off,
-						 sizeof(*q));
+						     sizeof(*q));
 
 		if (!shared)
 			return -EINVAL;
@@ -543,9 +513,10 @@ static int client_comm_vmshm_validate_layout(struct client_comm_vmshm_dev *d)
 		    !client_comm_vmshm_avail(d, q) ||
 		    !client_comm_vmshm_used(d, q) ||
 		    !client_comm_vmshm_ptr(d, q->msg_pool_off,
-					 q->queue_size * q->msg_size))
+					   q->queue_size * q->msg_size))
 			return -EINVAL;
-		if (smp_load_acquire(&client_comm_vmshm_avail(d, q)->idx) != 0 ||
+		if (smp_load_acquire(&client_comm_vmshm_avail(d, q)->idx) !=
+			    0 ||
 		    smp_load_acquire(&client_comm_vmshm_used(d, q)->idx) != 0)
 			return -EBUSY;
 	}
@@ -663,8 +634,7 @@ static int client_comm_vmshm_queue_send(struct client_comm_vmshm_dev *d,
 }
 
 static int client_comm_vmshm_queue_recv(struct client_comm_vmshm_dev *d,
-					u32 queue_id,
-					struct vmshm_comm_rx *rx)
+					u32 queue_id, struct vmshm_comm_rx *rx)
 {
 	struct proxy_comm_vmshm_queue_object *q;
 	struct proxy_comm_vmshm_desc *descs, descriptor, *desc = &descriptor;
@@ -707,8 +677,7 @@ static int client_comm_vmshm_queue_recv(struct client_comm_vmshm_dev *d,
 
 	expected_msg_off = q->msg_pool_off + desc_id * q->msg_size;
 	if (desc->msg_off != expected_msg_off ||
-	    desc->msg_capacity != q->msg_size ||
-	    desc->msg_len < sizeof(*msg) ||
+	    desc->msg_capacity != q->msg_size || desc->msg_len < sizeof(*msg) ||
 	    desc->msg_len > q->msg_size)
 		goto out_used;
 
@@ -818,7 +787,7 @@ client_comm_vmshm_record_irq_work_latency(struct client_comm_vmshm_dev *d)
 }
 
 static void client_comm_vmshm_kick_proxy(struct client_comm_vmshm_dev *d,
-					const struct vmshm_comm_tx *tx)
+					 const struct vmshm_comm_tx *tx)
 {
 	d->realm->notify(d->realm->channel, tx->type, tx->seq);
 }
@@ -847,8 +816,9 @@ u64 client_comm_vmshm_rmm_channel(void)
 }
 EXPORT_SYMBOL_GPL(client_comm_vmshm_rmm_channel);
 
-static int client_comm_vmshm_send_to_proxy(const struct vmshm_comm_tx *tx,
-					 struct client_comm_vmshm_rpc_sample *sample)
+static int
+client_comm_vmshm_send_to_proxy(const struct vmshm_comm_tx *tx,
+				struct client_comm_vmshm_rpc_sample *sample)
 {
 	struct client_comm_vmshm_dev *d = &client_comm_vmshm_dev;
 	u64 start_ns;
@@ -861,9 +831,8 @@ static int client_comm_vmshm_send_to_proxy(const struct vmshm_comm_tx *tx,
 	}
 
 	start_ns = sample ? ktime_get_ns() : 0;
-	ret = client_comm_vmshm_queue_send(d,
-					   PROXY_COMM_VMSHM_Q_CLIENT_TO_PROXY,
-					   tx);
+	ret = client_comm_vmshm_queue_send(
+		d, PROXY_COMM_VMSHM_Q_CLIENT_TO_PROXY, tx);
 	if (sample)
 		sample->queue_ns += ktime_get_ns() - start_ns;
 	if (!ret) {
@@ -889,9 +858,8 @@ static int client_comm_vmshm_recv_from_proxy(struct vmshm_comm_rx *rx)
 		goto out_unlock;
 	}
 
-	ret = client_comm_vmshm_queue_recv(d,
-					   PROXY_COMM_VMSHM_Q_PROXY_TO_CLIENT,
-					   rx);
+	ret = client_comm_vmshm_queue_recv(
+		d, PROXY_COMM_VMSHM_Q_PROXY_TO_CLIENT, rx);
 
 out_unlock:
 	mutex_unlock(&d->lock);
@@ -903,7 +871,8 @@ out_unlock:
  */
 static int client_comm_vmshm_dispatch_response(struct client_comm_vmshm_dev *d)
 {
-	u8 payload[PROXY_COMM_VMSHM_MSG_SIZE - sizeof(struct proxy_comm_vmshm_msg)] = {};
+	u8 payload[PROXY_COMM_VMSHM_MSG_SIZE -
+		   sizeof(struct proxy_comm_vmshm_msg)] = {};
 	struct vmshm_comm_rx rx = {
 		.payload = payload,
 		.payload_capacity = sizeof(payload),
@@ -913,11 +882,12 @@ static int client_comm_vmshm_dispatch_response(struct client_comm_vmshm_dev *d)
 
 	if (ret)
 		return ret;
+	if (unlikely(!rx.reply_to))
+		return -EPROTO;
 
 	spin_lock(&d->waiters_lock);
 	list_for_each_entry(waiter, &d->waiters, node) {
-		if (waiter->seq == rx.reply_to &&
-		    waiter->rsp_type == rx.type)
+		if (waiter->seq == rx.reply_to && waiter->rsp_type == rx.type)
 			goto found_waiter;
 	}
 	waiter = NULL;
@@ -941,9 +911,9 @@ found_waiter:
 	spin_unlock(&d->waiters_lock);
 
 	if (!waiter)
-		pr_info_ratelimited("client_comm_vmshm: dropping unexpected rsp type=0x%x reply_to=%llu status=%d len=%u\n",
-				    rx.type, rx.reply_to, rx.status,
-				    rx.len);
+		pr_info_ratelimited(
+			"client_comm_vmshm: dropping unexpected rsp type=0x%x reply_to=%llu status=%d len=%u\n",
+			rx.type, rx.reply_to, rx.status, rx.len);
 	return 0;
 }
 
@@ -952,10 +922,15 @@ static void client_comm_vmshm_rx_work(struct work_struct *work)
 	struct client_comm_vmshm_dev *d =
 		container_of(work, struct client_comm_vmshm_dev, rx_work);
 	bool rechecked = false;
+	unsigned int budget = CLIENT_COMM_VMSHM_RX_WORK_BUDGET;
 	int ret;
 
 	client_comm_vmshm_record_irq_work_latency(d);
 	for (;;) {
+		if (!budget--) {
+			schedule_work(&d->rx_work);
+			break;
+		}
 		ret = client_comm_vmshm_dispatch_response(d);
 		if (ret == -ENOENT && d->realm && d->irq_notify && !rechecked) {
 			ret = d->realm->arm(d->realm->channel);
@@ -968,7 +943,9 @@ static void client_comm_vmshm_rx_work(struct work_struct *work)
 			break;
 		rechecked = false;
 		if (ret) {
-			pr_warn_ratelimited("client_comm_vmshm: IRQ recv failed (%d)\n", ret);
+			pr_warn_ratelimited(
+				"client_comm_vmshm: IRQ recv failed (%d)\n",
+				ret);
 			break;
 		}
 	}
@@ -978,27 +955,31 @@ static void client_comm_vmshm_rx_work(struct work_struct *work)
  * caller owns the hint. IRQ work can dispatch concurrently through the same
  * queue and waiter locks; it never changes the polling owner's hint.
  */
-static void client_comm_vmshm_poll_response(struct client_comm_vmshm_dev *d,
-					  struct client_comm_vmshm_waiter *waiter)
+static void
+client_comm_vmshm_poll_response(struct client_comm_vmshm_dev *d,
+				struct client_comm_vmshm_waiter *waiter)
 {
-	unsigned int budget = min(READ_ONCE(client_comm_vmshm_realm_poll_us), 1000U);
+	unsigned int budget =
+		min(READ_ONCE(client_comm_vmshm_realm_poll_us), 1000U);
 	struct proxy_comm_vmshm_used_ring *used = NULL;
 	u64 deadline;
 	int ret;
 
-	if (!budget || !d->realm || !d->irq_notify || completion_done(&waiter->done) ||
-	    !mutex_trylock(&d->poll_lock))
+	if (!budget || !d->realm || !d->irq_notify ||
+	    completion_done(&waiter->done) || !mutex_trylock(&d->poll_lock))
 		return;
 
 	mutex_lock(&d->lock);
 	if (client_comm_vmshm_ready_locked(d)) {
 		struct proxy_comm_vmshm_queue_object *q =
-			client_comm_vmshm_queue_obj(d, PROXY_COMM_VMSHM_Q_PROXY_TO_CLIENT);
+			client_comm_vmshm_queue_obj(
+				d, PROXY_COMM_VMSHM_Q_PROXY_TO_CLIENT);
 
 		if (q)
 			used = client_comm_vmshm_used(d, q);
 		if (used) {
-			WRITE_ONCE(used->flags, PROXY_COMM_VMSHM_USED_NO_NOTIFY);
+			WRITE_ONCE(used->flags,
+				   PROXY_COMM_VMSHM_USED_NO_NOTIFY);
 			smp_mb();
 		}
 	}
@@ -1037,8 +1018,9 @@ out_unlock:
  * ARM and then acquire-recheck before sleeping, including callers that could
  * not take poll_lock. Never infer our completion from another waiter's reply.
  */
-static void client_comm_vmshm_prepare_response_wait(struct client_comm_vmshm_dev *d,
-						 struct client_comm_vmshm_waiter *waiter)
+static void
+client_comm_vmshm_prepare_response_wait(struct client_comm_vmshm_dev *d,
+					struct client_comm_vmshm_waiter *waiter)
 {
 	int ret;
 
@@ -1062,9 +1044,26 @@ static void client_comm_vmshm_receive(void *data)
 	schedule_work(&d->rx_work);
 }
 
-int client_comm_vmshm_call(u32 req_type, u32 req_flags,
-			   const void *req_payload, u32 req_len,
-			   u32 rsp_type, void *rsp_payload,
+/* This local policy does not alter wire flags, identity or response parsing.
+ * Only the new typed advisory wait can sleep without the ordinary reply poll.
+ */
+static bool client_comm_vmshm_event_wait(u32 type, u32 flags,
+					 const void *payload, u32 bytes,
+					 u32 reply_type, u32 reply_capacity)
+{
+	struct panthor_vmshm_rmm_task_req request;
+
+	if (type != PANTHOR_VMSHM_MSG_RMM_TASK_REQ || flags != 0U ||
+	    payload == NULL || bytes != sizeof(request) ||
+	    reply_type != PANTHOR_VMSHM_MSG_RMM_TASK_RSP ||
+	    reply_capacity != sizeof(struct panthor_vmshm_rmm_task_rsp))
+		return false;
+	memcpy(&request, payload, sizeof(request));
+	return request.action == PANTHOR_VMSHM_RMM_TASK_WAIT_HINT;
+}
+
+int client_comm_vmshm_call(u32 req_type, u32 req_flags, const void *req_payload,
+			   u32 req_len, u32 rsp_type, void *rsp_payload,
 			   u32 rsp_payload_capacity,
 			   struct vmshm_comm_rx *rsp_rx)
 {
@@ -1086,6 +1085,10 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 		.req_type = req_type,
 	};
 	bool track_concurrency = stats_enabled && !serialize;
+	bool event_wait = client_comm_vmshm_event_wait(req_type, req_flags,
+						       req_payload, req_len,
+						       rsp_type,
+						       rsp_payload_capacity);
 
 	if (req_len && !req_payload)
 		return -EINVAL;
@@ -1107,7 +1110,7 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 
 		while (active > peak) {
 			int old = atomic_cmpxchg(&client_comm_vmshm_rpc_peak,
-						peak, active);
+						 peak, active);
 
 			if (old == peak)
 				break;
@@ -1120,8 +1123,15 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 	}
 
 	seq = (u64)atomic64_inc_return(&d->next_seq);
+	if (unlikely(!seq)) {
+		seq = (u64)atomic64_inc_return(&d->next_seq);
+		if (unlikely(!seq)) {
+			ret = -EOVERFLOW;
+			goto out_unlock;
+		}
+	}
 	tx.seq = seq;
-	timeout_ms = client_comm_vmshm_rpc_timeout();
+	timeout_ms = event_wait ? 20U : client_comm_vmshm_rpc_timeout();
 
 	{
 		struct client_comm_vmshm_waiter waiter = {
@@ -1143,7 +1153,8 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 		spin_unlock(&d->waiters_lock);
 
 		send_start_ns = stats_enabled ? ktime_get_ns() : 0;
-		ret = client_comm_vmshm_send_to_proxy(&tx, stats_enabled ? &sample : NULL);
+		ret = client_comm_vmshm_send_to_proxy(
+			&tx, stats_enabled ? &sample : NULL);
 		if (stats_enabled)
 			sample.send_ns += ktime_get_ns() - send_start_ns;
 		if (ret) {
@@ -1157,7 +1168,8 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 		timeout = msecs_to_jiffies(timeout_ms);
 		expires = jiffies + timeout;
 		wait_start_ns = stats_enabled ? ktime_get_ns() : 0;
-		client_comm_vmshm_poll_response(d, &waiter);
+		if (!event_wait)
+			client_comm_vmshm_poll_response(d, &waiter);
 		if (stats_enabled) {
 			phase_start_ns = ktime_get_ns();
 			sample.reply_poll_ns += phase_start_ns - wait_start_ns;
@@ -1169,12 +1181,14 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 		phase_start_ns = stats_enabled ? ktime_get_ns() : 0;
 		timeout = wait_for_completion_timeout(&waiter.done, timeout);
 		if (stats_enabled)
-			sample.completion_wait_ns += ktime_get_ns() - phase_start_ns;
+			sample.completion_wait_ns +=
+				ktime_get_ns() - phase_start_ns;
 		if (!timeout) {
 			bool completed;
 
 			if (stats_enabled)
-				sample.wait_ns += ktime_get_ns() - wait_start_ns;
+				sample.wait_ns +=
+					ktime_get_ns() - wait_start_ns;
 			spin_lock(&d->waiters_lock);
 			completed = list_empty(&waiter.node);
 			if (!list_empty(&waiter.node))
@@ -1183,9 +1197,10 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 
 			ret = completed ? waiter.status : -ETIMEDOUT;
 			if (ret == -ETIMEDOUT)
-				pr_warn_ratelimited("client_comm_vmshm: RPC timeout op=%s req_type=0x%x seq=%llu timeout_ms=%u\n",
-						    client_comm_vmshm_req_name(req_type),
-						    req_type, seq, timeout_ms);
+				pr_warn_ratelimited(
+					"client_comm_vmshm: RPC timeout op=%s req_type=0x%x seq=%llu timeout_ms=%u\n",
+					client_comm_vmshm_req_name(req_type),
+					req_type, seq, timeout_ms);
 			if (!ret && rsp_rx)
 				*rsp_rx = waiter.rsp_rx;
 			goto out_unlock;
@@ -1229,10 +1244,10 @@ static int client_comm_vmshm_hello_selftest_run(void)
 	int ret;
 
 	memset(ack, 0, sizeof(ack));
-	ret = client_comm_vmshm_call(VMSHM_COMM_SELFTEST_HELLO_REQ, 0,
-				     hello, sizeof(hello),
-				     VMSHM_COMM_SELFTEST_HELLO_RSP,
-				     ack, sizeof(ack), &rx);
+	ret = client_comm_vmshm_call(VMSHM_COMM_SELFTEST_HELLO_REQ, 0, hello,
+				     sizeof(hello),
+				     VMSHM_COMM_SELFTEST_HELLO_RSP, ack,
+				     sizeof(ack), &rx);
 	if (ret) {
 		pr_warn("client_comm_vmshm: hello selftest request failed (%d)\n",
 			ret);
@@ -1245,8 +1260,8 @@ static int client_comm_vmshm_hello_selftest_run(void)
 		return -EPROTO;
 	}
 
-	pr_info("client_comm_vmshm: hello selftest sent %s and got %s\n",
-		hello, ack);
+	pr_info("client_comm_vmshm: hello selftest sent %s and got %s\n", hello,
+		ack);
 	return 0;
 }
 #else
@@ -1266,10 +1281,9 @@ static int client_comm_vmshm_perf_noop_rtt(void)
 	for (i = 0; i < iters; i++) {
 		u64 start_ns = ktime_get_ns();
 
-		ret = client_comm_vmshm_call(VMSHM_COMM_PERF_NOOP_REQ, 0,
-					     NULL, 0,
-					     VMSHM_COMM_PERF_NOOP_RSP,
-					     NULL, 0, NULL);
+		ret = client_comm_vmshm_call(VMSHM_COMM_PERF_NOOP_REQ, 0, NULL,
+					     0, VMSHM_COMM_PERF_NOOP_RSP, NULL,
+					     0, NULL);
 		if (ret) {
 			pr_warn("client_comm_vmshm: perf noop_rtt failed iter=%d ret=%d\n",
 				i, ret);
@@ -1376,8 +1390,9 @@ static int client_comm_vmshm_perf_burst(void)
 		done += batch;
 	}
 	elapsed_ns = ktime_get_ns() - start_ns;
-	rpc_per_sec = elapsed_ns ? div64_u64((u64)iters * NSEC_PER_SEC,
-					     elapsed_ns) : 0;
+	rpc_per_sec = elapsed_ns ?
+			      div64_u64((u64)iters * NSEC_PER_SEC, elapsed_ns) :
+			      0;
 
 	pr_info("client_comm_vmshm: perf burst iters=%u depth=%u elapsed_ns=%llu rpc_per_sec=%llu\n",
 		iters, depth, elapsed_ns, rpc_per_sec);
@@ -1404,10 +1419,9 @@ static int client_comm_vmshm_perf_fetch_proxy_report(void)
 	int ret;
 
 	memset(&report, 0, sizeof(report));
-	ret = client_comm_vmshm_call(VMSHM_COMM_PERF_REPORT_REQ, 0,
-				     NULL, 0,
-				     VMSHM_COMM_PERF_REPORT_RSP,
-				     &report, sizeof(report), &rx);
+	ret = client_comm_vmshm_call(VMSHM_COMM_PERF_REPORT_REQ, 0, NULL, 0,
+				     VMSHM_COMM_PERF_REPORT_RSP, &report,
+				     sizeof(report), &rx);
 	if (ret) {
 		pr_warn("client_comm_vmshm: perf proxy report failed (%d)\n",
 			ret);
@@ -1451,20 +1465,22 @@ static int client_comm_vmshm_perf_selftest_run(void)
 #endif
 
 static int client_comm_vmshm_notify_init(struct platform_device *pdev,
-                                          struct client_comm_vmshm_dev *d)
+					 struct client_comm_vmshm_dev *d)
 {
-	int ret = d->realm->subscribe(d->realm->channel, client_comm_vmshm_receive, d);
+	int ret = d->realm->subscribe(d->realm->channel,
+				      client_comm_vmshm_receive, d);
 
 	if (ret)
 		return ret;
 	d->irq_notify = true;
-	dev_info(&pdev->dev, "RMM event IRQ enabled channel=%llu\n", d->realm->channel);
+	dev_info(&pdev->dev, "RMM event IRQ enabled channel=%llu\n",
+		 d->realm->channel);
 	schedule_work(&d->rx_work);
 	return 0;
 }
 
 static void client_comm_vmshm_notify_stop(struct platform_device *pdev,
-                                         struct client_comm_vmshm_dev *d)
+					  struct client_comm_vmshm_dev *d)
 {
 	if (d->irq_notify)
 		d->realm->unsubscribe(d->realm->channel);
@@ -1486,9 +1502,9 @@ static int client_comm_vmshm_release(struct inode *inode, struct file *filp)
 }
 
 static const struct file_operations client_comm_vmshm_fops = {
-	.owner		= THIS_MODULE,
-	.open		= client_comm_vmshm_open,
-	.release	= client_comm_vmshm_release,
+	.owner = THIS_MODULE,
+	.open = client_comm_vmshm_open,
+	.release = client_comm_vmshm_release,
 };
 
 static int client_comm_vmshm_probe(struct platform_device *pdev)
@@ -1502,8 +1518,8 @@ static int client_comm_vmshm_probe(struct platform_device *pdev)
 	/* Realm mappings must come from the kernel's authenticated RMM grant,
 	 * never from Host-supplied memslots/device-tree identifiers. */
 	if (!is_realm_world() || !realm || !realm->client_vmid ||
-				!realm->channel || !realm->notify || !realm->subscribe ||
-				!realm->unsubscribe || !realm->arm)
+	    !realm->channel || !realm->notify || !realm->subscribe ||
+	    !realm->unsubscribe || !realm->arm)
 		return -EPERM;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -1552,7 +1568,8 @@ static int client_comm_vmshm_probe(struct platform_device *pdev)
 
 	ret = client_comm_vmshm_attach_layout(&client_comm_vmshm_dev);
 	if (ret) {
-		dev_err(&pdev->dev, "shared protocol attach failed (%d)\n", ret);
+		dev_err(&pdev->dev, "shared protocol attach failed (%d)\n",
+			ret);
 		goto err_unmap;
 	}
 
@@ -1560,12 +1577,13 @@ static int client_comm_vmshm_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_unmap;
 
-	dev_info(&pdev->dev,
-		 "attached protocol generation=%u objects=%u heap=[0x%x,0x%x]\n",
-		 client_comm_vmshm_dev.hdr->generation,
-		 client_comm_vmshm_dev.hdr->object_count,
-		 client_comm_vmshm_dev.hdr->heap_base_off,
-		 client_comm_vmshm_dev.hdr->heap_size);
+	dev_info(
+		&pdev->dev,
+		"attached protocol generation=%u objects=%u heap=[0x%x,0x%x]\n",
+		client_comm_vmshm_dev.hdr->generation,
+		client_comm_vmshm_dev.hdr->object_count,
+		client_comm_vmshm_dev.hdr->heap_base_off,
+		client_comm_vmshm_dev.hdr->heap_size);
 
 	ret = client_comm_vmshm_hello_selftest_run();
 	if (ret)
@@ -1584,8 +1602,8 @@ static int client_comm_vmshm_probe(struct platform_device *pdev)
 
 	cdev_init(&client_comm_vmshm_dev.cdev, &client_comm_vmshm_fops);
 	client_comm_vmshm_dev.cdev.owner = THIS_MODULE;
-	ret = cdev_add(&client_comm_vmshm_dev.cdev,
-		       client_comm_vmshm_dev.devt, 1);
+	ret = cdev_add(&client_comm_vmshm_dev.cdev, client_comm_vmshm_dev.devt,
+		       1);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "cdev_add failed (%d)\n", ret);
 		goto err_unregister_chrdev;
@@ -1601,8 +1619,7 @@ static int client_comm_vmshm_probe(struct platform_device *pdev)
 	client_comm_vmshm_dev.dev = device_create(client_comm_vmshm_dev.class,
 						  &pdev->dev,
 						  client_comm_vmshm_dev.devt,
-						  NULL,
-						  CLIENT_COMM_VMSHM_NAME);
+						  NULL, CLIENT_COMM_VMSHM_NAME);
 	if (IS_ERR(client_comm_vmshm_dev.dev)) {
 		ret = PTR_ERR(client_comm_vmshm_dev.dev);
 		dev_err(&pdev->dev, "device_create failed (%d)\n", ret);
@@ -1636,9 +1653,11 @@ static void client_comm_vmshm_remove(struct platform_device *pdev)
 	client_comm_vmshm_notify_stop(pdev, d);
 	cancel_work_sync(&d->rx_work);
 	if (d->realm)
-		dev_info(&pdev->dev, "[REALM_RESPONSE_POLL_STATS] attempts=%llu completed_before_sleep=%llu arms_before_sleep=%lld\n",
-			 d->realm_poll_attempts, d->realm_poll_completed,
-			 atomic64_read(&d->realm_sleep_arms));
+		dev_info(
+			&pdev->dev,
+			"[REALM_RESPONSE_POLL_STATS] attempts=%llu completed_before_sleep=%llu arms_before_sleep=%lld\n",
+			d->realm_poll_attempts, d->realm_poll_completed,
+			atomic64_read(&d->realm_sleep_arms));
 	device_destroy(d->class, d->devt);
 	class_destroy(d->class);
 	cdev_del(&d->cdev);

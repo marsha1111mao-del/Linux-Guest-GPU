@@ -138,7 +138,7 @@ static void dma_fence_chain_cb(struct dma_fence *f, struct dma_fence_cb *cb)
 
 	chain = container_of(cb, typeof(*chain), cb);
 	init_irq_work(&chain->work, dma_fence_chain_irq_work);
-	irq_work_queue(&chain->work);
+	irq_work_queue_local_batch(&chain->work);
 	dma_fence_put(f);
 }
 

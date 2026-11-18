@@ -103,16 +103,6 @@ module_param_named(max_inflight_jobs, panthor_max_inflight_jobs, uint, 0444);
 MODULE_PARM_DESC(max_inflight_jobs,
 		 "Maximum admitted GPU jobs (0 uses normal queue limits)");
 
-static unsigned int panthor_sched_tick_ms = 10;
-module_param_named(sched_tick_ms, panthor_sched_tick_ms, uint, 0644);
-MODULE_PARM_DESC(sched_tick_ms,
-		 "Panthor CSG scheduler timeslice in milliseconds (0 keeps the default 10 ms)");
-
-static bool panthor_sched_highpri_wq;
-module_param_named(sched_highpri_wq, panthor_sched_highpri_wq, bool, 0644);
-MODULE_PARM_DESC(sched_highpri_wq,
-		 "Use a high-priority Panthor scheduler workqueue for diagnostic proxy-VM scheduling experiments");
-
 static bool panthor_realm_sync_only_diag;
 module_param_named(realm_sync_only_diag, panthor_realm_sync_only_diag, bool, 0644);
 MODULE_PARM_DESC(realm_sync_only_diag,
@@ -207,10 +197,6 @@ struct panthor_scheduler {
 
 	/** @tick_work: Work executed on a scheduling tick. */
 	struct delayed_work tick_work;
-	atomic64_t irq_tail_direct;
-	atomic64_t irq_tail_deferred;
-	spinlock_t completion_lookup_lock;
-	atomic64_t raw_completed_jobs;
 
 	/**
 	 * @sync_upd_work: Work used to process synchronization object updates.
@@ -665,8 +651,6 @@ struct panthor_group {
 
 	/** @completion_lock: Serializes deferred/inline completion and termination. */
 	struct mutex completion_lock;
-	spinlock_t completion_irq_lock;
-	struct list_head raw_done_jobs;
 
 	/** @sync_upd_work: Work used to check/signal job fences. */
 	struct work_struct sync_upd_work;
@@ -1014,9 +998,9 @@ panthor_dump_queue_diag_locked(struct panthor_device *ptdev,
 	struct panthor_job *job, *first_job = NULL;
 	u64 first_stream = 0, first_rb_start = 0, first_rb_end = 0;
 	u64 first_seqno = 0, sync_seqno = 0;
-	u64 sync_raw0 = 0, sync_raw1 = 0, rb_probe = 0;
+	bool rb_probe_present = false;
 	u32 first_stream_size = 0, first_latest_flush = 0;
-	u32 sync_status = 0, in_flight = 0;
+	u32 sync_status = 0, in_flight = 0, sampled_nonzero = 0;
 
 	lockdep_assert_held(&ptdev->scheduler->lock);
 
@@ -1030,8 +1014,6 @@ panthor_dump_queue_diag_locked(struct panthor_device *ptdev,
 		syncobj = group->syncobjs->kmap + (cs_id * sizeof(*syncobj));
 		sync_seqno = READ_ONCE(syncobj->seqno);
 		sync_status = READ_ONCE(syncobj->status);
-		sync_raw0 = READ_ONCE(*(u64 *)syncobj);
-		sync_raw1 = READ_ONCE(*((u64 *)syncobj + 1));
 	}
 
 	spin_lock(&queue->fence_ctx.lock);
@@ -1089,8 +1071,6 @@ panthor_dump_queue_diag_locked(struct panthor_device *ptdev,
 		 (unsigned long long)READ_ONCE(cs_iface->output->fatal_info));
 
 	if (first_job) {
-		u64 instr[8] = {};
-
 		if (queue->ringbuf && queue->ringbuf->kmap) {
 			u32 rb_size = panthor_kernel_bo_size(queue->ringbuf);
 			u32 probe_off = panthor_realm_sync_only_active() ?
@@ -1098,43 +1078,36 @@ panthor_dump_queue_diag_locked(struct panthor_device *ptdev,
 					((first_rb_start + sizeof(u64) *
 					  NUM_INSTRS_PER_SLOT) & (rb_size - 1));
 
-			rb_probe = READ_ONCE(*(u64 *)(queue->ringbuf->kmap + probe_off));
+			rb_probe_present = READ_ONCE(*(u64 *)(queue->ringbuf->kmap +
+							      probe_off)) != 0;
 
-			for (u32 i = 0; i < ARRAY_SIZE(instr); i++) {
-				u32 rb_off = (first_rb_start + i * sizeof(instr[0])) &
+			for (u32 i = 0; i < 8U; i++) {
+				u32 rb_off = (first_rb_start + i * sizeof(u64)) &
 					     (rb_size - 1);
+				u64 instruction = READ_ONCE(*(u64 *)(queue->ringbuf->kmap +
+								      rb_off));
 
-				instr[i] = READ_ONCE(*(u64 *)(queue->ringbuf->kmap + rb_off));
+				sampled_nonzero += instruction != 0;
 			}
 		}
 
 		drm_err(&ptdev->base,
-			 "[MZH][PANTHOR_JOB_DIAG] reason=%s csg=%u cs=%u first_stream=%#llx first_stream_size=%u first_latest_flush=%u first_rb_start=%llu first_rb_end=%llu first_fence_seqno=%llu sync_raw0=%#llx sync_raw1=%#llx rb_probe=%#llx bad_stream=%#llx bad_stream_size=%u bad_latest_flush=%u bad_rb_start=%llu bad_rb_end=%llu\n",
+			 "[MZH][PANTHOR_JOB_DIAG] reason=%s csg=%u cs=%u first_stream=%#llx first_stream_size=%u first_latest_flush=%u first_rb_start=%llu first_rb_end=%llu first_fence_seqno=%llu rb_probe_present=%u bad_stream=%#llx bad_stream_size=%u bad_latest_flush=%u bad_rb_start=%llu bad_rb_end=%llu\n",
 			 reason, csg_id, cs_id,
 			 (unsigned long long)first_stream, first_stream_size,
 			 first_latest_flush,
 			 (unsigned long long)first_rb_start,
 			 (unsigned long long)first_rb_end,
 			 (unsigned long long)first_seqno,
-			 (unsigned long long)sync_raw0,
-			 (unsigned long long)sync_raw1,
-			 (unsigned long long)rb_probe,
+			 rb_probe_present,
 			 bad_job ? (unsigned long long)bad_job->call_info.start : 0,
 			 bad_job ? bad_job->call_info.size : 0,
 			 bad_job ? bad_job->call_info.latest_flush : 0,
 			 bad_job ? (unsigned long long)bad_job->ringbuf.start : 0,
 			 bad_job ? (unsigned long long)bad_job->ringbuf.end : 0);
 		drm_err(&ptdev->base,
-			 "[MZH][PANTHOR_JOB_INSTR] reason=%s csg=%u cs=%u instr0=%#llx instr1=%#llx instr2=%#llx instr3=%#llx instr4=%#llx instr5=%#llx instr6=%#llx instr7=%#llx\n",
-			 reason, csg_id, cs_id,
-			 (unsigned long long)instr[0],
-			 (unsigned long long)instr[1],
-			 (unsigned long long)instr[2],
-			 (unsigned long long)instr[3],
-			 (unsigned long long)instr[4],
-			 (unsigned long long)instr[5],
-			 (unsigned long long)instr[6],
-			 (unsigned long long)instr[7]);
+			 "[MZH][PANTHOR_JOB_CONTENT_DIAG] reason=%s csg=%u cs=%u sampled_words=8 sampled_nonzero=%u\n",
+			 reason, csg_id, cs_id, sampled_nonzero);
 	}
 }
 
@@ -1370,9 +1343,7 @@ group_bind_locked(struct panthor_group *group, u32 csg_id)
 	for (u32 i = 0; i < group->queue_count; i++)
 		group->queues[i]->doorbell_id = csg_id + 1;
 
-	spin_lock(&ptdev->scheduler->completion_lookup_lock);
 	csg_slot->group = group;
-	spin_unlock(&ptdev->scheduler->completion_lookup_lock);
 
 	return 0;
 }
@@ -1408,9 +1379,7 @@ group_unbind_locked(struct panthor_group *group)
 	for (u32 i = 0; i < group->queue_count; i++)
 		group->queues[i]->doorbell_id = -1;
 
-	spin_lock(&ptdev->scheduler->completion_lookup_lock);
 	slot->group = NULL;
-	spin_unlock(&ptdev->scheduler->completion_lookup_lock);
 
 	group_put(group);
 	return 0;
@@ -2181,29 +2150,15 @@ void panthor_sched_try_process_fw_events(struct panthor_device *ptdev)
 		return;
 	if (atomic_read(&sched->reset.in_progress) ||
 	    panthor_device_reset_is_pending(ptdev) || !mutex_trylock(&sched->lock)) {
-		atomic64_inc(&sched->irq_tail_deferred);
 		sched_queue_work(sched, fw_events);
 		goto out;
 	}
-	atomic64_inc(&sched->irq_tail_direct);
+
 	process_fw_events_locked(sched, completed);
 	mutex_unlock(&sched->lock);
 	complete_fw_groups(sched, completed);
 out:
 	drm_dev_exit(cookie);
-}
-
-void panthor_sched_dump_irq_tail_stats(struct panthor_device *ptdev)
-{
-	struct panthor_scheduler *sched = ptdev->scheduler;
-
-	if (sched)
-		drm_info(&ptdev->base, "IRQ_TAIL_COMPLETION direct=%lld deferred=%lld\n",
-			 atomic64_read(&sched->irq_tail_direct),
-			 atomic64_read(&sched->irq_tail_deferred));
-	if (sched)
-		drm_info(&ptdev->base, "RAW_FENCE_OBSERVATION completed_jobs=%lld\n",
-			 atomic64_read(&sched->raw_completed_jobs));
 }
 
 /**
@@ -2537,7 +2492,6 @@ panthor_build_job_instrs(struct panthor_job *job,
 
 	memset(call_instrs, 0, sizeof(u64) * NUM_INSTRS_PER_SLOT);
 
-
 	if (realm_sync_only) {
 		drm_err_once(&ptdev->base,
 			     "[MZH][PANTHOR_SYNC_ONLY_DIAG] Realm trusted-GPU scheduler completion diagnostic enabled\n");
@@ -2630,14 +2584,11 @@ group_term_post_processing(struct panthor_group *group)
 	LIST_HEAD(faulty_jobs);
 	bool cookie;
 	u32 i = 0;
-	unsigned long flags;
 
 	if (drm_WARN_ON(&group->ptdev->base, group_can_run(group)))
 		return;
 
 	mutex_lock(&group->completion_lock);
-	spin_lock_irqsave(&group->completion_irq_lock, flags);
-	list_splice_init(&group->raw_done_jobs, &faulty_jobs);
 	cookie = dma_fence_begin_signalling();
 	for (i = 0; i < group->queue_count; i++) {
 		struct panthor_queue *queue = group->queues[i];
@@ -2670,7 +2621,6 @@ group_term_post_processing(struct panthor_group *group)
 		sched_queue_work(group->ptdev->scheduler, sync_upd);
 	}
 	dma_fence_end_signalling(cookie);
-	spin_unlock_irqrestore(&group->completion_irq_lock, flags);
 	mutex_unlock(&group->completion_lock);
 
 	list_for_each_entry_safe(job, tmp, &faulty_jobs, node) {
@@ -3435,7 +3385,6 @@ static void group_complete_jobs(struct panthor_group *group)
 	LIST_HEAD(done_jobs);
 	u32 queue_idx;
 	bool cookie;
-	unsigned long flags;
 
 	lockdep_assert_not_held(&group->ptdev->scheduler->lock);
 
@@ -3443,8 +3392,6 @@ static void group_complete_jobs(struct panthor_group *group)
 	mutex_lock(&group->completion_lock);
 	cookie = dma_fence_begin_signalling();
 	panthor_vm_sync_mapped_bos(group->vm, DMA_FROM_DEVICE);
-	spin_lock_irqsave(&group->completion_irq_lock, flags);
-	list_splice_init(&group->raw_done_jobs, &done_jobs);
 	panthor_group_syncobjs_sync_for_cpu(group);
 	for (queue_idx = 0; queue_idx < group->queue_count; queue_idx++) {
 		struct panthor_queue *queue = group->queues[queue_idx];
@@ -3466,89 +3413,12 @@ static void group_complete_jobs(struct panthor_group *group)
 		spin_unlock(&queue->fence_ctx.lock);
 	}
 	dma_fence_end_signalling(cookie);
-	spin_unlock_irqrestore(&group->completion_irq_lock, flags);
 	mutex_unlock(&group->completion_lock);
 
 	list_for_each_entry_safe(job, job_tmp, &done_jobs, node) {
 		list_del_init(&job->node);
 		panthor_job_put(&job->base);
 	}
-}
-
-static u32 group_observe_raw_completions(struct panthor_group *group, u32 budget)
-{
-	struct panthor_job *job, *next;
-	u32 queue_idx, completed = 0;
-	bool cookie;
-	int ret;
-
-	if (!budget || !panthor_vm_is_managed(group->vm) ||
-	    !spin_trylock(&group->completion_irq_lock))
-		return 0;
-	if (READ_ONCE(group->state) != PANTHOR_CS_GROUP_ACTIVE ||
-	    !group_can_run(group) || panthor_vm_is_unusable(group->vm) ||
-	    panthor_vm_has_unhandled_faults(group->vm) ||
-	    atomic_read(&group->ptdev->scheduler->reset.in_progress) ||
-	    panthor_device_reset_is_pending(group->ptdev))
-		goto out_unlock;
-	ret = panthor_kernel_bo_sync_for_cpu(group->ptdev, group->syncobjs, 0,
-		ALIGN(group->queue_count * sizeof(struct panthor_syncobj_64b),
-		      dma_get_cache_alignment()));
-	if (ret)
-		goto out_unlock;
-	cookie = dma_fence_begin_signalling();
-	for (queue_idx = 0; queue_idx < group->queue_count && completed < budget;
-	     queue_idx++) {
-		struct panthor_queue *queue = group->queues[queue_idx];
-		struct panthor_syncobj_64b *syncobj = group->syncobjs->kmap +
-			queue_idx * sizeof(*syncobj);
-
-		if (!queue || READ_ONCE(syncobj->status) ||
-		    !spin_trylock(&queue->fence_ctx.lock))
-			continue;
-		list_for_each_entry_safe(job, next, &queue->fence_ctx.in_flight_jobs, node) {
-			if (completed == budget ||
-			    READ_ONCE(syncobj->seqno) < job->done_fence->seqno)
-				break;
-			list_move_tail(&job->node, &group->raw_done_jobs);
-			dma_fence_signal_locked(job->done_fence);
-			completed++;
-		}
-		spin_unlock(&queue->fence_ctx.lock);
-	}
-	dma_fence_end_signalling(cookie);
-out_unlock:
-	spin_unlock(&group->completion_irq_lock);
-	if (completed)
-		group_queue_work(group, sync_upd);
-	return completed;
-}
-
-void panthor_sched_observe_raw_completions(struct panthor_device *ptdev, u32 events)
-{
-	struct panthor_scheduler *sched = ptdev->scheduler;
-	struct panthor_group *groups[MAX_CSGS] = { 0 };
-	u32 slot, completed = 0;
-
-	if (!cc_platform_has(CC_ATTR_MEM_ENCRYPT) || !sched ||
-	    atomic_read(&sched->reset.in_progress) ||
-	    panthor_device_reset_is_pending(ptdev) ||
-	    !spin_trylock(&sched->completion_lookup_lock))
-		return;
-	events &= GENMASK(MAX_CSGS - 1, 0);
-	while (events) {
-		slot = __ffs(events);
-		groups[slot] = group_get(sched->csg_slots[slot].group);
-		events &= ~BIT(slot);
-	}
-	spin_unlock(&sched->completion_lookup_lock);
-	for (slot = 0; slot < MAX_CSGS; slot++) {
-		if (!groups[slot])
-			continue;
-		completed += group_observe_raw_completions(groups[slot], 8 - completed);
-		group_put(groups[slot]);
-	}
-	atomic64_add(completed, &sched->raw_completed_jobs);
 }
 
 static void group_sync_upd_work(struct work_struct *work)
@@ -4019,6 +3889,11 @@ int panthor_group_create(struct panthor_file *pfile,
 	u32 gid, i, suspend_size;
 	int ret;
 
+	if (!group_args->queues.count ||
+	    group_args->queues.count > sched->cs_slot_count ||
+	    group_args->queues.count > MAX_CS_PER_CSG)
+		return -EINVAL;
+
 	if (group_args->pad)
 		return -EINVAL;
 
@@ -4040,8 +3915,7 @@ int panthor_group_create(struct panthor_file *pfile,
 		return -ENOMEM;
 
 	mutex_init(&group->completion_lock);
-	spin_lock_init(&group->completion_irq_lock);
-	INIT_LIST_HEAD(&group->raw_done_jobs);
+
 	spin_lock_init(&group->fatal_lock);
 	kref_init(&group->refcount);
 	group->state = PANTHOR_CS_GROUP_CREATED;
@@ -4485,15 +4359,11 @@ int panthor_sched_init(struct panthor_device *ptdev)
 
 	sched->last_tick = 0;
 	sched->resched_target = U64_MAX;
-	sched->tick_period = msecs_to_jiffies(panthor_sched_tick_ms ?
-					      panthor_sched_tick_ms : 10);
+	sched->tick_period = msecs_to_jiffies(10);
 	INIT_DELAYED_WORK(&sched->tick_work, tick_work);
 	INIT_WORK(&sched->sync_upd_work, sync_upd_work);
 	INIT_WORK(&sched->fw_events_work, process_fw_events_work);
-	atomic64_set(&sched->irq_tail_direct, 0);
-	atomic64_set(&sched->irq_tail_deferred, 0);
-	spin_lock_init(&sched->completion_lookup_lock);
-	atomic64_set(&sched->raw_completed_jobs, 0);
+
 	atomic_set(&sched->fw_events, 0);
 	atomic_set(&sched->idle_event, 0);
 
@@ -4529,11 +4399,7 @@ int panthor_sched_init(struct panthor_device *ptdev)
 	 * system is running out of memory.
 	 */
 	sched->heap_alloc_wq = alloc_workqueue("panthor-heap-alloc", WQ_UNBOUND, 0);
-	sched->wq = alloc_workqueue("panthor-csf-sched",
-				    WQ_MEM_RECLAIM |
-					    (panthor_sched_highpri_wq ?
-					     WQ_HIGHPRI : 0),
-				    0);
+	sched->wq = alloc_workqueue("panthor-csf-sched", WQ_MEM_RECLAIM, 0);
 	if (!sched->wq || !sched->heap_alloc_wq) {
 		panthor_sched_fini(&ptdev->base, sched);
 		drm_err(&ptdev->base, "Failed to allocate the workqueues");

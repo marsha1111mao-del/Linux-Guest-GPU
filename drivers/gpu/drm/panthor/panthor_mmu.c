@@ -24,7 +24,6 @@
 #include <linux/kmemleak.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/proxy_vmshm.h>
 #include <linux/realm_gpu.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
@@ -150,8 +149,6 @@ struct panthor_vma {
  * request.
  */
 struct panthor_vm_op_ctx {
-	/* Held through async scheduling and released after execution/cleanup. */
-	u64 private_authorization;
 	/** @rsvd_page_tables: Pages reserved for the MMU page table update. */
 	struct {
 		/** @count: Number of pages reserved. */
@@ -219,17 +216,6 @@ struct panthor_vm_op_ctx {
 		 * to allocate in ::run_job().
 		 */
 		struct sg_table *sgt;
-
-		/**
-		 * @vmshm_spans: Translated vmshm-object payload spans.
-		 *
-		 * Only set for vmshm-backed GEMs. These spans cover the original
-		 * map request and are consumed by the GPUVA map step.
-		 */
-		struct proxy_vmshm_span *vmshm_spans;
-
-		/** @vmshm_span_count: Number of entries in @vmshm_spans. */
-		unsigned int vmshm_span_count;
 
 		/**
 		 * @new_vma: The new VMA object that will be inserted to the VA tree.
@@ -301,7 +287,6 @@ struct panthor_vm {
 	struct mutex op_lock;
 	/* Mappings requiring real cache maintenance; protected by op_lock. */
 	struct list_head realm_sync_vmas;
-	bool managed_vmshm;
 	u64 private_channel;
 	u64 private_context;
 
@@ -753,11 +738,6 @@ bool panthor_vm_is_unusable(struct panthor_vm *vm)
 	return vm->unusable;
 }
 
-bool panthor_vm_is_managed(struct panthor_vm *vm)
-{
-	return vm->managed_vmshm;
-}
-
 static void panthor_vm_release_as_locked(struct panthor_vm *vm)
 {
 	struct panthor_device *ptdev = vm->ptdev;
@@ -979,7 +959,7 @@ static int panthor_vm_flush_range(struct panthor_vm *vm, u64 iova, u64 size)
 	struct panthor_device *ptdev = vm->ptdev;
 	int ret = 0, cookie;
 
-	if (vm->as.id < 0)
+	if (vm->private_context || vm->as.id < 0)
 		return 0;
 
 	/* If the device is unplugged, we just silently skip the flush. */
@@ -1009,25 +989,11 @@ static int panthor_vm_unmap_pages(struct panthor_vm *vm, u64 iova, u64 size)
 	struct io_pgtable_ops *ops = vm->pgtbl_ops;
 	u64 offset = 0;
 
-	if (vm->private_context) {
-		if (!IS_ALIGNED(iova | size, SZ_4K))
-			return -EINVAL;
-		while (offset < size) {
-			u64 count = min_t(u64, (size - offset) / SZ_4K,
-					  REALM_GPU_BATCH_PAGES);
-			struct realm_gpu_call call = {
-				.operation = REALM_GPU_SERVICE_UNMAP,
-				.handle = vm->private_context,
-				.args = { vm->private_channel, iova + offset, count },
-			};
-			int ret = realm_gpu_private_call(&call);
-
-			if (ret || call.status || !count)
-				return ret ?: -EACCES;
-			offset += count * SZ_4K;
-		}
-		return 0;
-	}
+	/* Client/RMM has already committed real private PTEs. Native teardown
+	 * and GPUVA callbacks only retire the Proxy's functional metadata.
+	 */
+	if (vm->private_context)
+		return IS_ALIGNED(iova | size, SZ_4K) ? 0 : -EINVAL;
 
 	drm_dbg(&ptdev->base, "unmap: as=%d, iova=%llx, len=%llx", vm->as.id,
 		iova, size);
@@ -1172,72 +1138,6 @@ panthor_vm_map_paddr_range(struct panthor_vm *vm, u64 start_iova,
 	}
 
 	return 0;
-}
-
-static int
-panthor_vm_map_vmshm_spans(struct panthor_vm *vm, u64 iova, int prot,
-			   const struct proxy_vmshm_span *spans,
-			   unsigned int span_count, u64 offset, u64 size)
-{
-	u64 end, expected_iova, start_iova = iova;
-	unsigned int i;
-	int ret;
-
-	if (!spans || !span_count)
-		return -EINVAL;
-	if (size > U64_MAX - offset)
-		return -EOVERFLOW;
-
-	end = offset + size;
-	expected_iova = iova;
-
-	for (i = 0; i < span_count; i++) {
-		const struct proxy_vmshm_span *span = &spans[i];
-		u64 span_start = span->logical_offset;
-		u64 span_end = span_start + span->size;
-		u64 start, stop, delta;
-		phys_addr_t paddr;
-
-		if (span_end <= offset || span_start >= end)
-			continue;
-
-		start = max(offset, span_start);
-		stop = min(end, span_end);
-		if (stop <= start)
-			continue;
-
-		if (expected_iova != iova + start - offset) {
-			if (expected_iova != start_iova)
-				drm_WARN_ON(&vm->ptdev->base,
-					    panthor_vm_unmap_pages(
-						    vm, start_iova,
-						    expected_iova - start_iova));
-			return -EINVAL;
-		}
-
-		delta = start - span_start;
-		paddr = span->gpa + delta;
-		ret = panthor_vm_map_paddr_range(vm, start_iova, &expected_iova,
-						 paddr, prot, stop - start);
-		if (ret)
-			return ret;
-	}
-
-	if (expected_iova != iova + size) {
-		if (expected_iova != start_iova)
-			drm_WARN_ON(&vm->ptdev->base,
-				    panthor_vm_unmap_pages(
-					    vm, start_iova,
-					    expected_iova - start_iova));
-		return -EINVAL;
-	}
-
-	if (span_count)
-		pr_info_ratelimited("panthor: VM_BIND vmshm payload mapped iova=0x%llx size=0x%llx spans=%u first_gpa=%pa\n",
-				    start_iova, size, span_count,
-				    &spans[0].gpa);
-
-	return panthor_vm_flush_range(vm, start_iova, size);
 }
 
 static int panthor_vm_map_shmem_pages(struct panthor_vm *vm,
@@ -1420,7 +1320,7 @@ static void panthor_vm_bo_put(struct drm_gpuvm_bo *vm_bo)
 	 * was hold by this object.
 	 */
 	if (unpin && !bo->base.base.import_attach &&
-	    !panthor_gem_is_vmshm_backed(bo) && !panthor_gem_is_private(bo))
+	    !panthor_gem_is_private(bo))
 		drm_gem_shmem_unpin(&bo->base);
 
 	drm_gpuvm_put(vm);
@@ -1435,19 +1335,6 @@ static void panthor_vm_cleanup_op_ctx(struct panthor_vm_op_ctx *op_ctx,
 	u32 remaining_pt_count =
 		op_ctx->rsvd_page_tables.count - op_ctx->rsvd_page_tables.ptr;
 
-	if (op_ctx->private_authorization) {
-		struct realm_gpu_call call = {
-			.operation = REALM_GPU_SERVICE_MAP_RELEASE,
-			.handle = vm->private_context,
-			.args = { vm->private_channel, op_ctx->private_authorization },
-		};
-
-		/* Fully consumed grants are already gone. A failed release cannot
-		 * authorize reuse or release Client backing; RMM retains references.
-		 */
-		realm_gpu_private_call(&call);
-		op_ctx->private_authorization = 0;
-	}
 	if (remaining_pt_count) {
 		kmem_cache_free_bulk(pt_cache, remaining_pt_count,
 				     op_ctx->rsvd_page_tables.pages +
@@ -1455,7 +1342,6 @@ static void panthor_vm_cleanup_op_ctx(struct panthor_vm_op_ctx *op_ctx,
 	}
 
 	kfree(op_ctx->rsvd_page_tables.pages);
-	kfree(op_ctx->map.vmshm_spans);
 
 	if (op_ctx->map.vm_bo)
 		panthor_vm_bo_put(op_ctx->map.vm_bo);
@@ -1534,12 +1420,10 @@ static int panthor_vm_prepare_map_op_ctx(struct panthor_vm_op_ctx *op_ctx,
 {
 	struct drm_gpuvm_bo *preallocated_vm_bo;
 	struct sg_table *sgt = NULL;
-	bool vmshm_backed;
 	bool private_backed;
 	bool realm_native_shmem;
 	u64 pt_count;
 	int ret;
-	unsigned int max_spans = 0;
 
 	if (!bo)
 		return -EINVAL;
@@ -1569,56 +1453,14 @@ static int panthor_vm_prepare_map_op_ctx(struct panthor_vm_op_ctx *op_ctx,
 	op_ctx->va.range = size;
 	op_ctx->va.addr = va;
 	op_ctx->map.bo_offset = offset;
-	vmshm_backed = panthor_gem_is_vmshm_backed(bo);
 	realm_native_shmem = cc_platform_has(CC_ATTR_MEM_ENCRYPT) &&
-			     !vmshm_backed && !private_backed && !bo->base.base.import_attach;
-	if (vmshm_backed) {
-		u32 perms = PROXY_VMSHM_PERM_GPU_READ;
-
-		if (!(flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY))
-			perms |= PROXY_VMSHM_PERM_GPU_WRITE;
-		ret = proxy_vmshm_obj_check_gpu_map(bo->vmshm_payload, perms);
-		if (ret)
-			return ret;
-		mutex_lock(&bo->gpuva_list_lock);
-		if (bo->vmshm_vm_root_gem &&
-		    bo->vmshm_vm_root_gem != panthor_vm_root_gem(vm)) {
-			ret = -EACCES;
-		} else if (!bo->vmshm_vm_root_gem) {
-			bo->vmshm_vm_root_gem = panthor_vm_root_gem(vm);
-			drm_gem_object_get(bo->vmshm_vm_root_gem);
-		}
-		mutex_unlock(&bo->gpuva_list_lock);
-		if (ret)
-			return ret;
-	}
+			     !private_backed && !bo->base.base.import_attach;
 
 	ret = panthor_vm_op_ctx_prealloc_vmas(op_ctx);
 	if (ret)
 		goto err_cleanup;
 
-	if (vmshm_backed) {
-		max_spans = proxy_vmshm_obj_nr_segments(bo->vmshm_payload);
-		if (!max_spans) {
-			ret = -EINVAL;
-			goto err_cleanup;
-		}
-
-		op_ctx->map.vmshm_spans =
-			kcalloc(max_spans, sizeof(*op_ctx->map.vmshm_spans),
-				GFP_KERNEL);
-		if (!op_ctx->map.vmshm_spans) {
-			ret = -ENOMEM;
-			goto err_cleanup;
-		}
-
-		ret = proxy_vmshm_obj_translate(bo->vmshm_payload, offset, size,
-						op_ctx->map.vmshm_spans,
-						max_spans,
-						&op_ctx->map.vmshm_span_count);
-		if (ret)
-			goto err_cleanup;
-	} else if (!bo->base.base.import_attach && !private_backed) {
+	if (!bo->base.base.import_attach && !private_backed) {
 		/* Pre-reserve the BO pages, so the map operation doesn't have to
 		 * allocate.
 		 */
@@ -1627,7 +1469,7 @@ static int panthor_vm_prepare_map_op_ctx(struct panthor_vm_op_ctx *op_ctx,
 			goto err_cleanup;
 	}
 
-	if (!vmshm_backed && !realm_native_shmem && !private_backed) {
+	if (!realm_native_shmem && !private_backed) {
 		sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
 		if (IS_ERR(sgt)) {
 			if (!bo->base.base.import_attach)
@@ -1642,7 +1484,7 @@ static int panthor_vm_prepare_map_op_ctx(struct panthor_vm_op_ctx *op_ctx,
 
 	preallocated_vm_bo = drm_gpuvm_bo_create(&vm->base, &bo->base.base);
 	if (!preallocated_vm_bo) {
-		if (!bo->base.base.import_attach && !vmshm_backed && !private_backed)
+		if (!bo->base.base.import_attach && !private_backed)
 			drm_gem_shmem_unpin(&bo->base);
 
 		ret = -ENOMEM;
@@ -1668,7 +1510,7 @@ static int panthor_vm_prepare_map_op_ctx(struct panthor_vm_op_ctx *op_ctx,
 	 * which will be released in panthor_vm_bo_put().
 	 */
 	if (preallocated_vm_bo != op_ctx->map.vm_bo &&
-	    !bo->base.base.import_attach && !vmshm_backed && !private_backed)
+	    !bo->base.base.import_attach && !private_backed)
 		drm_gem_shmem_unpin(&bo->base);
 
 	/* L1, L2 and L3 page tables.
@@ -1894,7 +1736,7 @@ panthor_vm_create_check_args(const struct panthor_device *ptdev,
 static int panthor_vm_pool_create_vm_internal(struct panthor_device *ptdev,
 			      struct panthor_vm_pool *pool,
 			      struct drm_panthor_vm_create *args,
-			      bool managed_vmshm, u64 channel, u64 context)
+			      u64 channel, u64 context)
 {
 	u64 kernel_va_start, kernel_va_range;
 	struct panthor_vm *vm;
@@ -1912,7 +1754,6 @@ static int panthor_vm_pool_create_vm_internal(struct panthor_device *ptdev,
 			       kernel_va_start, kernel_va_range, channel, context);
 	if (IS_ERR(vm))
 		return PTR_ERR(vm);
-	vm->managed_vmshm = managed_vmshm;
 
 	ret = xa_alloc(&pool->xa, &id, vm,
 		       XA_LIMIT(1, PANTHOR_MAX_VMS_PER_FILE), GFP_KERNEL);
@@ -1927,11 +1768,10 @@ static int panthor_vm_pool_create_vm_internal(struct panthor_device *ptdev,
 }
 
 int panthor_vm_pool_create_vm(struct panthor_device *ptdev,
-		struct panthor_vm_pool *pool, struct drm_panthor_vm_create *args,
-		bool managed_vmshm)
+		struct panthor_vm_pool *pool, struct drm_panthor_vm_create *args)
 {
 	return panthor_vm_pool_create_vm_internal(ptdev, pool, args,
-						 managed_vmshm, 0, 0);
+						 0, 0);
 }
 
 int panthor_vm_pool_create_private_vm(struct panthor_device *ptdev,
@@ -1948,7 +1788,7 @@ int panthor_vm_pool_create_private_vm(struct panthor_device *ptdev,
 	if (ret || call.status || call.result[0] || call.result[1] ||
 	    call.result[2] || call.result[3])
 		return ret ?: -EACCES;
-	return panthor_vm_pool_create_vm_internal(ptdev, pool, args, true, channel, context);
+	return panthor_vm_pool_create_vm_internal(ptdev, pool, args, channel, context);
 }
 
 static void panthor_vm_destroy(struct panthor_vm *vm)
@@ -2465,46 +2305,11 @@ static int panthor_gpuva_sm_step_map(struct drm_gpuva_op *op, void *priv)
 	panthor_vma_init(vma, op_ctx->flags & PANTHOR_VM_MAP_FLAGS);
 
 	if (panthor_gem_is_private(bo)) {
-		u64 done = 0, size = op->map.va.range;
-		u32 prot = REALM_GPU_READ;
-
-		if (!(vma->flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY))
-			prot |= REALM_GPU_WRITE;
-		if (!(vma->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC))
-			prot |= REALM_GPU_EXEC;
-		if (!(vma->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED))
-			prot |= REALM_GPU_CACHE;
-		if (!op_ctx->private_authorization)
-			return -EACCES;
-		ret = 0;
-		while (done < size) {
-			u64 count = min_t(u64, (size - done) / SZ_4K,
-					  REALM_GPU_BATCH_PAGES);
-			struct realm_gpu_call call = {
-				.operation = REALM_GPU_SERVICE_MAP,
-				.handle = vm->private_context,
-				.args = { vm->private_channel, op_ctx->private_authorization,
-					op->map.gem.offset + done, op->map.va.addr + done,
-					(count << 8) | prot },
-			};
-
-			ret = realm_gpu_private_call_checked(&call);
-			if (ret || !count) {
-				ret = ret ?: -EINVAL;
-				if (done)
-					panthor_vm_unmap_pages(vm, op->map.va.addr, done);
-				break;
-			}
-			done += count * SZ_4K;
-		}
-	} else if (panthor_gem_is_vmshm_backed(bo))
-		ret = panthor_vm_map_vmshm_spans(vm, op->map.va.addr,
-						 flags_to_prot(vma->flags),
-						 op_ctx->map.vmshm_spans,
-						 op_ctx->map.vmshm_span_count,
-						 op->map.gem.offset,
-						 op->map.va.range);
-	else if (cc_platform_has(CC_ATTR_MEM_ENCRYPT) &&
+		/* Never call SERVICE_MAP here: only the original Client owns PTE
+		 * transactions. The Proxy keeps GEM/GPUVA links for driver use.
+		 */
+		ret = vm->private_context ? 0 : -EACCES;
+	} else if (cc_platform_has(CC_ATTR_MEM_ENCRYPT) &&
 		 !bo->base.base.import_attach)
 		ret = panthor_vm_map_shmem_pages(vm, bo, op->map.va.addr,
 						 flags_to_prot(vma->flags),
@@ -2940,17 +2745,13 @@ static void panthor_vm_bind_job_cleanup_op_ctx_work(struct work_struct *work)
 	panthor_vm_bind_job_put(&job->base);
 }
 
-static int panthor_vm_bind_check_authorization(struct panthor_vm *vm,
-		const struct drm_panthor_vm_bind_op *op, u64 authorization)
+static int panthor_vm_bind_check_metadata(struct panthor_vm *vm,
+		const struct drm_panthor_vm_bind_op *op, u64 mapping_version)
 {
-	bool private_map = vm->private_context &&
-		(op->flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK) ==
-		DRM_PANTHOR_VM_BIND_OP_TYPE_MAP;
-
-	/* Reject before GPUVA callbacks can unmap an existing mapping. The RMM
-	 * additionally checks the actual grant tuple when the map executes.
+	/* Private native bindings are only reached by explicit post-commit
+	 * metadata sync. Ordinary shared/native users supply zero.
 	 */
-	return !!authorization == private_map ? 0 : -EACCES;
+	return !!mapping_version == !!vm->private_context ? 0 : -EACCES;
 }
 
 /**
@@ -2958,13 +2759,13 @@ static int panthor_vm_bind_check_authorization(struct panthor_vm *vm,
  * @file: File.
  * @vm: VM targeted by the VM_BIND job.
  * @op: VM operation data.
- * @authorization: Client-issued RMM mapping grant, zero for ordinary VMs.
+ * @mapping_version: Committed private metadata version, zero for ordinary VMs.
  *
  * Return: A valid pointer on success, an ERR_PTR() otherwise.
  */
 struct drm_sched_job *
 panthor_vm_bind_job_create(struct drm_file *file, struct panthor_vm *vm,
-			   const struct drm_panthor_vm_bind_op *op, u64 authorization)
+			   const struct drm_panthor_vm_bind_op *op, u64 mapping_version)
 {
 	struct panthor_vm_bind_job *job;
 	int ret;
@@ -2974,7 +2775,7 @@ panthor_vm_bind_job_create(struct drm_file *file, struct panthor_vm *vm,
 
 	if (vm->destroyed || vm->unusable)
 		return ERR_PTR(-EINVAL);
-	ret = panthor_vm_bind_check_authorization(vm, op, authorization);
+	ret = panthor_vm_bind_check_metadata(vm, op, mapping_version);
 	if (ret)
 		return ERR_PTR(ret);
 
@@ -2987,7 +2788,6 @@ panthor_vm_bind_job_create(struct drm_file *file, struct panthor_vm *vm,
 		kfree(job);
 		return ERR_PTR(ret);
 	}
-	job->ctx.private_authorization = authorization;
 
 	INIT_WORK(&job->cleanup_op_ctx_work,
 		  panthor_vm_bind_job_cleanup_op_ctx_work);
@@ -3070,17 +2870,17 @@ void panthor_vm_update_resvs(struct panthor_vm *vm, struct drm_exec *exec,
  * @file: File.
  * @vm: VM targeted by the VM operation.
  * @op: Data describing the VM operation.
- * @authorization: Client-issued RMM mapping grant, zero for ordinary VMs.
+ * @mapping_version: Committed private metadata version, zero for ordinary VMs.
  *
  * Return: 0 on success, a negative error code otherwise.
  */
 int panthor_vm_bind_exec_sync_op(struct drm_file *file, struct panthor_vm *vm,
-				 struct drm_panthor_vm_bind_op *op, u64 authorization)
+				 struct drm_panthor_vm_bind_op *op, u64 mapping_version)
 {
 	struct panthor_vm_op_ctx op_ctx;
 	int ret;
 
-	ret = panthor_vm_bind_check_authorization(vm, op, authorization);
+	ret = panthor_vm_bind_check_metadata(vm, op, mapping_version);
 	if (ret)
 		return ret;
 
@@ -3094,7 +2894,6 @@ int panthor_vm_bind_exec_sync_op(struct drm_file *file, struct panthor_vm *vm,
 	ret = panthor_vm_bind_prepare_op_ctx(file, vm, op, &op_ctx);
 	if (ret)
 		return ret;
-	op_ctx.private_authorization = authorization;
 
 	ret = panthor_vm_exec_op(vm, &op_ctx, false);
 	panthor_vm_cleanup_op_ctx(&op_ctx, vm);
@@ -3183,7 +2982,7 @@ int panthor_vm_prepare_mapped_bos_resvs(struct drm_exec *exec,
 	ret = drm_gpuvm_prepare_vm(&vm->base, exec, slot_count);
 	if (ret)
 		return ret;
-	if (vm->managed_vmshm)
+	if (vm->private_context)
 		return 0;
 
 	return drm_gpuvm_prepare_objects(&vm->base, exec, slot_count);
@@ -3199,7 +2998,7 @@ int panthor_vm_sync_mapped_bos(struct panthor_vm *vm,
 		return 0;
 
 	drm_gpuvm_resv_assert_held(&vm->base);
-	if (vm->managed_vmshm)
+	if (vm->private_context)
 		return 0;
 
 	mutex_lock(&vm->op_lock);

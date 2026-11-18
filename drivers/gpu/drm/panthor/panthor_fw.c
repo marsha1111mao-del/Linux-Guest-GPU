@@ -1200,8 +1200,8 @@ static void panthor_job_irq_handler(struct panthor_device *ptdev, u32 status)
 
 	panthor_sched_report_fw_events(ptdev, status);
 }
-PANTHOR_IRQ_HANDLER_WITH_HOOKS(job, JOB, panthor_job_irq_handler,
-	panthor_sched_observe_raw_completions, panthor_sched_try_process_fw_events);
+PANTHOR_IRQ_HANDLER_WITH_POST(job, JOB, panthor_job_irq_handler,
+	panthor_sched_try_process_fw_events);
 
 static u64 panthor_fw_read_as_reg64(struct panthor_device *ptdev, u32 lo,
 				    u32 hi)

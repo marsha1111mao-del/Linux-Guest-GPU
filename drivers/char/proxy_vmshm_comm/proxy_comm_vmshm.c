@@ -27,12 +27,13 @@
 #include <linux/vmshm_comm_protocol.h>
 #include <linux/workqueue.h>
 
-#define PROXY_COMM_VMSHM_NAME		"proxy_comm_vmshm"
-#define PROXY_COMM_VMSHM_SELFTEST_REQ	0x54534551U /* "TSEQ" */
-#define PROXY_COMM_VMSHM_SELFTEST_RSP	0x54534552U /* "TSER" */
-/* Panthor registers 33 request types, in addition to manager/test services. */
-#define PROXY_COMM_VMSHM_MAX_HANDLERS	64
-#define PROXY_COMM_VMSHM_MAX_CHANNELS	32
+#define PROXY_COMM_VMSHM_NAME "proxy_comm_vmshm"
+#define PROXY_COMM_VMSHM_SELFTEST_REQ 0x54534551U /* "TSEQ" */
+#define PROXY_COMM_VMSHM_SELFTEST_RSP 0x54534552U /* "TSER" */
+/* Current Panthor metadata/task requests and transport test services. */
+#define PROXY_COMM_VMSHM_MAX_HANDLERS 64
+#define PROXY_COMM_VMSHM_MAX_CHANNELS 32
+#define PROXY_COMM_VMSHM_RX_WORK_BUDGET 256
 
 enum proxy_comm_vmshm_obj_type {
 	PROXY_COMM_VMSHM_OBJ_QUEUE = 1,
@@ -41,7 +42,6 @@ enum proxy_comm_vmshm_obj_type {
 	PROXY_COMM_VMSHM_OBJ_USED_RING,
 	PROXY_COMM_VMSHM_OBJ_MSG_POOL,
 };
-
 
 struct proxy_comm_vmshm_dev;
 
@@ -120,8 +120,8 @@ static bool proxy_comm_vmshm_range_valid(struct proxy_comm_vmshm_dev *d,
 	return size <= d->size - offset;
 }
 
-static void *proxy_comm_vmshm_ptr(struct proxy_comm_vmshm_dev *d,
-				  u32 offset, u32 size)
+static void *proxy_comm_vmshm_ptr(struct proxy_comm_vmshm_dev *d, u32 offset,
+				  u32 size)
 {
 	if (!proxy_comm_vmshm_range_valid(d, offset, size))
 		return NULL;
@@ -135,7 +135,8 @@ proxy_comm_vmshm_object_table(struct proxy_comm_vmshm_dev *d)
 	struct proxy_comm_vmshm_header *h = &d->layout;
 	u32 table_size;
 
-	table_size = h->object_capacity * sizeof(struct proxy_comm_vmshm_object);
+	table_size =
+		h->object_capacity * sizeof(struct proxy_comm_vmshm_object);
 	return proxy_comm_vmshm_ptr(d, h->object_table_off, table_size);
 }
 
@@ -199,8 +200,9 @@ static struct proxy_comm_vmshm_desc *
 proxy_comm_vmshm_descs(struct proxy_comm_vmshm_dev *d,
 		       struct proxy_comm_vmshm_queue_object *q)
 {
-	return proxy_comm_vmshm_ptr(d, q->desc_off,
-				    q->queue_size * sizeof(struct proxy_comm_vmshm_desc));
+	return proxy_comm_vmshm_ptr(
+		d, q->desc_off,
+		q->queue_size * sizeof(struct proxy_comm_vmshm_desc));
 }
 
 static struct proxy_comm_vmshm_avail_ring *
@@ -277,8 +279,7 @@ static int proxy_comm_vmshm_setup_queue(struct proxy_comm_vmshm_dev *d,
 	used_size = sizeof(struct proxy_comm_vmshm_used_ring) +
 		    PROXY_COMM_VMSHM_QUEUE_SIZE *
 			    sizeof(struct proxy_comm_vmshm_used_elem);
-	msg_pool_size = PROXY_COMM_VMSHM_QUEUE_SIZE *
-			PROXY_COMM_VMSHM_MSG_SIZE;
+	msg_pool_size = PROXY_COMM_VMSHM_QUEUE_SIZE * PROXY_COMM_VMSHM_MSG_SIZE;
 
 	ret = proxy_comm_vmshm_alloc_object(d, PROXY_COMM_VMSHM_OBJ_QUEUE,
 					    sizeof(*qobj),
@@ -344,7 +345,8 @@ static int proxy_comm_vmshm_setup_queue(struct proxy_comm_vmshm_dev *d,
 	qdesc->msg_pool_off = msg_pool_off;
 	qdesc->direction = direction;
 
-	memcpy(proxy_comm_vmshm_ptr(d, queue_off, sizeof(*qobj)), qobj, sizeof(*qobj));
+	memcpy(proxy_comm_vmshm_ptr(d, queue_off, sizeof(*qobj)), qobj,
+	       sizeof(*qobj));
 	return proxy_comm_vmshm_queue_reset(d, queue_id);
 }
 
@@ -410,18 +412,18 @@ static int proxy_comm_vmshm_validate_layout(struct proxy_comm_vmshm_dev *d)
 	    h->version != PROXY_COMM_VMSHM_VERSION ||
 	    h->header_size != sizeof(*h) ||
 	    h->queue_count != PROXY_COMM_VMSHM_MAX_QUEUES ||
-	    h->total_size > d->size ||
-	    h->object_count > h->object_capacity ||
+	    h->total_size > d->size || h->object_count > h->object_capacity ||
 	    h->object_capacity > PROXY_COMM_VMSHM_MAX_OBJECTS)
 		return -EINVAL;
-	table_size = h->object_capacity * sizeof(struct proxy_comm_vmshm_object);
+	table_size =
+		h->object_capacity * sizeof(struct proxy_comm_vmshm_object);
 	if (!proxy_comm_vmshm_range_valid(d, h->object_table_off, table_size) ||
 	    !proxy_comm_vmshm_range_valid(d, h->heap_base_off, h->heap_size))
 		return -EINVAL;
 	for (i = 0; i < PROXY_COMM_VMSHM_MAX_QUEUES; i++) {
 		struct proxy_comm_vmshm_queue_object *q = &d->queues[i];
 		void *shared = proxy_comm_vmshm_ptr(d, h->queues[i].queue_off,
-						 sizeof(*q));
+						    sizeof(*q));
 
 		if (!shared)
 			return -EINVAL;
@@ -440,7 +442,7 @@ static int proxy_comm_vmshm_validate_layout(struct proxy_comm_vmshm_dev *d)
 		    !proxy_comm_vmshm_avail(d, q) ||
 		    !proxy_comm_vmshm_used(d, q) ||
 		    !proxy_comm_vmshm_ptr(d, q->msg_pool_off,
-					 q->queue_size * q->msg_size))
+					  q->queue_size * q->msg_size))
 			return -EINVAL;
 		if (smp_load_acquire(&proxy_comm_vmshm_avail(d, q)->idx) != 0 ||
 		    smp_load_acquire(&proxy_comm_vmshm_used(d, q)->idx) != 0)
@@ -473,8 +475,8 @@ static int proxy_comm_vmshm_init_layout(struct proxy_comm_vmshm_dev *d)
 			continue;
 		}
 
-		if (cmpxchg(&h->magic, magic,
-			    PROXY_COMM_VMSHM_INIT_MAGIC) != magic)
+		if (cmpxchg(&h->magic, magic, PROXY_COMM_VMSHM_INIT_MAGIC) !=
+		    magic)
 			continue;
 
 		d->layout_owner = true;
@@ -564,8 +566,7 @@ static int proxy_comm_vmshm_queue_send(struct proxy_comm_vmshm_dev *d,
 }
 
 static int proxy_comm_vmshm_queue_recv(struct proxy_comm_vmshm_dev *d,
-				       u32 queue_id,
-				       struct vmshm_comm_rx *rx)
+				       u32 queue_id, struct vmshm_comm_rx *rx)
 {
 	struct proxy_comm_vmshm_queue_object *q;
 	struct proxy_comm_vmshm_desc *descs, descriptor, *desc = &descriptor;
@@ -608,8 +609,7 @@ static int proxy_comm_vmshm_queue_recv(struct proxy_comm_vmshm_dev *d,
 
 	expected_msg_off = q->msg_pool_off + desc_id * q->msg_size;
 	if (desc->msg_off != expected_msg_off ||
-	    desc->msg_capacity != q->msg_size ||
-	    desc->msg_len < sizeof(*msg) ||
+	    desc->msg_capacity != q->msg_size || desc->msg_len < sizeof(*msg) ||
 	    desc->msg_len > q->msg_size)
 		goto out_used;
 
@@ -819,7 +819,8 @@ static int proxy_comm_vmshm_selftest_full(struct proxy_comm_vmshm_dev *d)
 	return 0;
 }
 
-static int proxy_comm_vmshm_selftest_invalid_desc(struct proxy_comm_vmshm_dev *d)
+static int
+proxy_comm_vmshm_selftest_invalid_desc(struct proxy_comm_vmshm_dev *d)
 {
 	struct proxy_comm_vmshm_queue_object *q;
 	struct proxy_comm_vmshm_avail_ring *avail;
@@ -905,22 +906,26 @@ static int proxy_comm_vmshm_selftest_invalid_msg(struct proxy_comm_vmshm_dev *d)
 	return 0;
 }
 
-static int proxy_comm_vmshm_selftest_private_geometry(struct proxy_comm_vmshm_dev *d)
+static int
+proxy_comm_vmshm_selftest_private_geometry(struct proxy_comm_vmshm_dev *d)
 {
 	struct proxy_comm_vmshm_queue_object *q = &d->queues[0];
 	struct proxy_comm_vmshm_queue_object *shared;
 	struct proxy_comm_vmshm_header saved_header = *d->hdr;
 	struct proxy_comm_vmshm_queue_object saved_queue;
-	struct proxy_comm_vmshm_avail_ring *avail = proxy_comm_vmshm_avail(d, q);
+	struct proxy_comm_vmshm_avail_ring *avail =
+		proxy_comm_vmshm_avail(d, q);
 	struct proxy_comm_vmshm_used_ring *used = proxy_comm_vmshm_used(d, q);
 	u32 value = 0x12345678, received = 0;
 	struct vmshm_comm_tx tx = { .type = PROXY_COMM_VMSHM_SELFTEST_REQ,
-		.payload = &value, .len = sizeof(value) };
+				    .payload = &value,
+				    .len = sizeof(value) };
 	struct vmshm_comm_rx rx = { .payload = &received,
-		.payload_capacity = sizeof(received) };
+				    .payload_capacity = sizeof(received) };
 	int ret;
 
-	shared = proxy_comm_vmshm_ptr(d, d->layout.queues[0].queue_off, sizeof(*shared));
+	shared = proxy_comm_vmshm_ptr(d, d->layout.queues[0].queue_off,
+				      sizeof(*shared));
 	if (!shared || !avail || !used)
 		return -EINVAL;
 	saved_queue = *shared;
@@ -1024,17 +1029,19 @@ static bool proxy_comm_vmshm_ready_locked(struct proxy_comm_vmshm_dev *d)
 }
 
 static void proxy_comm_vmshm_kick_client(struct proxy_comm_vmshm_dev *d,
-					const struct vmshm_comm_tx *tx)
+					 const struct vmshm_comm_tx *tx)
 {
 	if (d->realm) {
 		struct proxy_comm_vmshm_queue_object *q =
-			proxy_comm_vmshm_queue_obj(d, PROXY_COMM_VMSHM_Q_PROXY_TO_CLIENT);
+			proxy_comm_vmshm_queue_obj(
+				d, PROXY_COMM_VMSHM_Q_PROXY_TO_CLIENT);
 		struct proxy_comm_vmshm_used_ring *used =
 			q ? proxy_comm_vmshm_used(d, q) : NULL;
 
 		/* Pair response publication with the caller's enable/ARM/recheck. */
 		smp_mb();
-		if (used && (READ_ONCE(used->flags) & PROXY_COMM_VMSHM_USED_NO_NOTIFY)) {
+		if (used && (READ_ONCE(used->flags) &
+			     PROXY_COMM_VMSHM_USED_NO_NOTIFY)) {
 			d->realm_response_suppressed++;
 			return;
 		}
@@ -1066,7 +1073,8 @@ proxy_comm_vmshm_dev_from_channel(struct proxy_comm_vmshm_channel *channel)
 
 bool proxy_comm_vmshm_channel_get(struct proxy_comm_vmshm_channel *channel)
 {
-	struct proxy_comm_vmshm_dev *d = proxy_comm_vmshm_dev_from_channel(channel);
+	struct proxy_comm_vmshm_dev *d =
+		proxy_comm_vmshm_dev_from_channel(channel);
 	bool ready;
 
 	if (!d)
@@ -1082,7 +1090,8 @@ EXPORT_SYMBOL_GPL(proxy_comm_vmshm_channel_get);
 
 void proxy_comm_vmshm_channel_put(struct proxy_comm_vmshm_channel *channel)
 {
-	struct proxy_comm_vmshm_dev *d = proxy_comm_vmshm_dev_from_channel(channel);
+	struct proxy_comm_vmshm_dev *d =
+		proxy_comm_vmshm_dev_from_channel(channel);
 
 	if (d)
 		refcount_dec(&d->users);
@@ -1109,7 +1118,8 @@ int proxy_comm_vmshm_quiesce(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(proxy_comm_vmshm_quiesce);
 
-u32 proxy_comm_vmshm_channel_client_vmid(struct proxy_comm_vmshm_channel *channel)
+u32 proxy_comm_vmshm_channel_client_vmid(
+	struct proxy_comm_vmshm_channel *channel)
 {
 	struct proxy_comm_vmshm_dev *d =
 		proxy_comm_vmshm_dev_from_channel(channel);
@@ -1118,9 +1128,11 @@ u32 proxy_comm_vmshm_channel_client_vmid(struct proxy_comm_vmshm_channel *channe
 }
 EXPORT_SYMBOL_GPL(proxy_comm_vmshm_channel_client_vmid);
 
-u64 proxy_comm_vmshm_channel_rmm_channel(struct proxy_comm_vmshm_channel *channel)
+u64 proxy_comm_vmshm_channel_rmm_channel(
+	struct proxy_comm_vmshm_channel *channel)
 {
-	struct proxy_comm_vmshm_dev *d = proxy_comm_vmshm_dev_from_channel(channel);
+	struct proxy_comm_vmshm_dev *d =
+		proxy_comm_vmshm_dev_from_channel(channel);
 	u64 id = 0;
 
 	if (!d)
@@ -1174,8 +1186,7 @@ static int proxy_comm_vmshm_recv_from_dev(struct proxy_comm_vmshm_dev *d,
 		goto out_unlock;
 	}
 
-	ret = proxy_comm_vmshm_queue_recv(d,
-					  PROXY_COMM_VMSHM_Q_CLIENT_TO_PROXY,
+	ret = proxy_comm_vmshm_queue_recv(d, PROXY_COMM_VMSHM_Q_CLIENT_TO_PROXY,
 					  rx);
 	if (!ret)
 		rx->proxy_channel = &d->channel;
@@ -1187,7 +1198,8 @@ out_unlock:
 
 static int proxy_comm_vmshm_dispatch_one(struct proxy_comm_vmshm_dev *d)
 {
-	u8 payload[PROXY_COMM_VMSHM_MSG_SIZE - sizeof(struct proxy_comm_vmshm_msg)];
+	u8 payload[PROXY_COMM_VMSHM_MSG_SIZE -
+		   sizeof(struct proxy_comm_vmshm_msg)];
 	proxy_comm_vmshm_rx_handler_t handler = NULL;
 	struct vmshm_comm_rx rx = {
 		.payload = payload,
@@ -1215,7 +1227,8 @@ static int proxy_comm_vmshm_dispatch_one(struct proxy_comm_vmshm_dev *d)
 	}
 	if (realm_xshm_trace_enabled())
 		realm_xshm_trace_receive(d->realm->channel, rx.seq, rx.type,
-					 d->trace_work_irq, d->trace_work_start);
+					 d->trace_work_irq,
+					 d->trace_work_start);
 
 	for (i = 0; i < PROXY_COMM_VMSHM_MAX_HANDLERS; i++) {
 		if (proxy_comm_vmshm_handlers[i].handler &&
@@ -1228,7 +1241,7 @@ static int proxy_comm_vmshm_dispatch_one(struct proxy_comm_vmshm_dev *d)
 
 	if (!handler) {
 		pr_debug("proxy_comm_vmshm: no handler for type 0x%x\n",
-		 rx.type);
+			 rx.type);
 		up_read(&proxy_comm_vmshm_handler_rwsem);
 		return 0;
 	}
@@ -1236,8 +1249,9 @@ static int proxy_comm_vmshm_dispatch_one(struct proxy_comm_vmshm_dev *d)
 	ret = handler(&rx, priv);
 	up_read(&proxy_comm_vmshm_handler_rwsem);
 	if (ret)
-		pr_warn_ratelimited("proxy_comm_vmshm: handler 0x%x failed (%d)\n",
-				    rx.type, ret);
+		pr_warn_ratelimited(
+			"proxy_comm_vmshm: handler 0x%x failed (%d)\n", rx.type,
+			ret);
 
 	return 0;
 }
@@ -1245,8 +1259,9 @@ static int proxy_comm_vmshm_dispatch_one(struct proxy_comm_vmshm_dev *d)
 static void proxy_comm_vmshm_drain_rx(struct proxy_comm_vmshm_dev *d)
 {
 	bool rechecked = false;
+	unsigned int budget = PROXY_COMM_VMSHM_RX_WORK_BUDGET;
 
-	for (;;) {
+	while (budget--) {
 		int ret = proxy_comm_vmshm_dispatch_one(d);
 
 		if (!ret) {
@@ -1268,10 +1283,12 @@ static void proxy_comm_vmshm_drain_rx(struct proxy_comm_vmshm_dev *d)
 			return;
 		}
 
-		pr_warn_ratelimited("proxy_comm_vmshm: dispatch recv failed (%d)\n",
-				    ret);
+		pr_warn_ratelimited(
+			"proxy_comm_vmshm: dispatch recv failed (%d)\n", ret);
 		return;
 	}
+
+	schedule_work(&d->rx_work);
 }
 
 static void proxy_comm_vmshm_rx_work(struct work_struct *work)
@@ -1460,8 +1477,7 @@ proxy_comm_vmshm_perf_send_report_rsp(struct proxy_comm_vmshm_channel *channel,
 {
 	struct proxy_comm_vmshm_dev *d =
 		proxy_comm_vmshm_dev_from_channel(channel);
-	struct vmshm_comm_perf_report report = {
-	};
+	struct vmshm_comm_perf_report report = {};
 	struct vmshm_comm_tx tx = {
 		.type = VMSHM_COMM_PERF_REPORT_RSP,
 		.reply_to = reply_to,
@@ -1501,8 +1517,9 @@ static int proxy_comm_vmshm_perf_noop_handler(const struct vmshm_comm_rx *rx,
 	proxy_comm_vmshm_dev_from_channel(rx->proxy_channel)->perf_noop_count++;
 	ret = proxy_comm_vmshm_perf_send_noop_rsp(rx->proxy_channel, rx->seq);
 	if (ret)
-		pr_warn_ratelimited("proxy_comm_vmshm: perf noop response failed (%d)\n",
-				    ret);
+		pr_warn_ratelimited(
+			"proxy_comm_vmshm: perf noop response failed (%d)\n",
+			ret);
 
 	return ret;
 }
@@ -1515,8 +1532,7 @@ static int proxy_comm_vmshm_perf_report_handler(const struct vmshm_comm_rx *rx,
 	if (!rx || rx->len)
 		return -EPROTO;
 
-	ret = proxy_comm_vmshm_perf_send_report_rsp(rx->proxy_channel,
-						   rx->seq);
+	ret = proxy_comm_vmshm_perf_send_report_rsp(rx->proxy_channel, rx->seq);
 	if (ret)
 		pr_warn("proxy_comm_vmshm: perf report response failed (%d)\n",
 			ret);
@@ -1528,22 +1544,22 @@ static int proxy_comm_vmshm_perf_selftest_register(void)
 {
 	int ret;
 
-	ret = proxy_comm_vmshm_register_handler(VMSHM_COMM_PERF_NOOP_REQ,
-						proxy_comm_vmshm_perf_noop_handler,
-						NULL);
+	ret = proxy_comm_vmshm_register_handler(
+		VMSHM_COMM_PERF_NOOP_REQ, proxy_comm_vmshm_perf_noop_handler,
+		NULL);
 	if (ret) {
 		pr_warn("proxy_comm_vmshm: perf noop handler register failed (%d)\n",
 			ret);
 		return ret;
 	}
 
-	ret = proxy_comm_vmshm_register_handler(VMSHM_COMM_PERF_REPORT_REQ,
-						proxy_comm_vmshm_perf_report_handler,
-						NULL);
+	ret = proxy_comm_vmshm_register_handler(
+		VMSHM_COMM_PERF_REPORT_REQ,
+		proxy_comm_vmshm_perf_report_handler, NULL);
 	if (ret) {
-		proxy_comm_vmshm_unregister_handler(VMSHM_COMM_PERF_NOOP_REQ,
-						    proxy_comm_vmshm_perf_noop_handler,
-						    NULL);
+		proxy_comm_vmshm_unregister_handler(
+			VMSHM_COMM_PERF_NOOP_REQ,
+			proxy_comm_vmshm_perf_noop_handler, NULL);
 		pr_warn("proxy_comm_vmshm: perf report handler register failed (%d)\n",
 			ret);
 		return ret;
@@ -1560,19 +1576,21 @@ static int proxy_comm_vmshm_perf_selftest_register(void)
 #endif
 
 static int proxy_comm_vmshm_notify_init(struct platform_device *pdev,
-                                          struct proxy_comm_vmshm_dev *d)
+					struct proxy_comm_vmshm_dev *d)
 {
-	int ret = d->realm->subscribe(d->realm->channel, proxy_comm_vmshm_receive, d);
+	int ret = d->realm->subscribe(d->realm->channel,
+				      proxy_comm_vmshm_receive, d);
 
 	if (ret)
 		return ret;
 	d->irq_notify = true;
-	dev_info(&pdev->dev, "RMM event IRQ enabled channel=%llu\n", d->realm->channel);
+	dev_info(&pdev->dev, "RMM event IRQ enabled channel=%llu\n",
+		 d->realm->channel);
 	return 0;
 }
 
 static void proxy_comm_vmshm_notify_stop(struct platform_device *pdev,
-                                         struct proxy_comm_vmshm_dev *d)
+					 struct proxy_comm_vmshm_dev *d)
 {
 	if (d->irq_notify)
 		d->realm->unsubscribe(d->realm->channel);
@@ -1599,9 +1617,9 @@ static int proxy_comm_vmshm_release(struct inode *inode, struct file *filp)
 }
 
 static const struct file_operations proxy_comm_vmshm_fops = {
-	.owner		= THIS_MODULE,
-	.open		= proxy_comm_vmshm_open,
-	.release	= proxy_comm_vmshm_release,
+	.owner = THIS_MODULE,
+	.open = proxy_comm_vmshm_open,
+	.release = proxy_comm_vmshm_release,
 };
 
 static void proxy_comm_vmshm_chardev_unregister(struct proxy_comm_vmshm_dev *d)
@@ -1676,8 +1694,8 @@ static int proxy_comm_vmshm_chardev_register(struct platform_device *pdev,
 
 	if (d->minor)
 		d->dev = device_create(proxy_comm_vmshm_class, &pdev->dev,
-				       d->devt, NULL, PROXY_COMM_VMSHM_NAME "%d",
-				       d->minor);
+				       d->devt, NULL,
+				       PROXY_COMM_VMSHM_NAME "%d", d->minor);
 	else
 		d->dev = device_create(proxy_comm_vmshm_class, &pdev->dev,
 				       d->devt, NULL, PROXY_COMM_VMSHM_NAME);
@@ -1726,8 +1744,8 @@ static int proxy_comm_vmshm_probe(struct platform_device *pdev)
 	/* Realm mappings must come from the kernel's authenticated RMM grant,
 	 * never from Host-supplied memslots/device-tree identifiers. */
 	if (!is_realm_world() || !realm || !realm->client_vmid ||
-				!realm->channel || !realm->notify || !realm->subscribe ||
-				!realm->unsubscribe || !realm->arm)
+	    !realm->channel || !realm->notify || !realm->subscribe ||
+	    !realm->unsubscribe || !realm->arm)
 		return -EPERM;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -1759,8 +1777,8 @@ static int proxy_comm_vmshm_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	dev_info(&pdev->dev, "GPA 0x%pa size 0x%pa client_vmid=%u\n",
-		 &d->gpa, &d->size, d->client_vmid);
+	dev_info(&pdev->dev, "GPA 0x%pa size 0x%pa client_vmid=%u\n", &d->gpa,
+		 &d->size, d->client_vmid);
 
 	d->base = memremap(d->gpa, d->size, MEMREMAP_WB);
 	if (!d->base) {
@@ -1853,8 +1871,11 @@ static void proxy_comm_vmshm_remove(struct platform_device *pdev)
 
 	cancel_work_sync(&d->rx_work);
 	if (d->realm)
-		dev_info(&pdev->dev, "[REALM_RESPONSE_NOTIFY_STATS] sent=%llu suppressed=%llu\n",
-			 d->realm_response_notifies, d->realm_response_suppressed);
+		dev_info(
+			&pdev->dev,
+			"[REALM_RESPONSE_NOTIFY_STATS] sent=%llu suppressed=%llu\n",
+			d->realm_response_notifies,
+			d->realm_response_suppressed);
 	proxy_comm_vmshm_chardev_unregister(d);
 	if (d->base) {
 		memunmap(d->base);

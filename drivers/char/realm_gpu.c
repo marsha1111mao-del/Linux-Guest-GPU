@@ -29,15 +29,26 @@
 #define PRIVATE_STATUS_FULL 3U
 #define PRIVATE_STATUS_INCOMPLETE 4U
 
+struct realm_gpu_bo_cache {
+	refcount_t refs;
+	struct realm_gpu_bo *idle;
+	u64 channel;
+	u64 hits, misses, rejected;
+	u32 access;
+	bool closing;
+};
+
 struct realm_gpu_bo {
 	struct list_head link;
 	struct page **pages;
 	unsigned long nr_pages;
 	u64 handle;
+	struct realm_gpu_bo_cache *cache;
 	refcount_t refs;
 	bool control;
 	bool resident;
 	bool uncached;
+	bool uncached_complete;
 };
 
 /* Also protects diagnostic calls against destroying kernel-owned handles. */
@@ -46,6 +57,8 @@ static LIST_HEAD(private_bos);
 struct realm_gpu_context {
 	struct list_head link;
 	u64 handle, heap_start;
+	u64 map_request_id;
+	bool map_failed;
 	bool retired;
 };
 static LIST_HEAD(private_contexts);
@@ -62,6 +75,7 @@ static LIST_HEAD(private_groups);
 struct realm_gpu_task {
 	struct list_head link;
 	u64 handle, channel, context;
+	u64 mapping_version;
 	/* Pending OOM continuation is fixed before the first trusted call. */
 	u64 heap_event, heap_object, heap_va;
 	u32 heap_queue, heap_pages, heap_total;
@@ -94,8 +108,9 @@ struct realm_gpu_heap {
 static LIST_HEAD(private_heaps);
 static void reap_heaps(void);
 static void task_drop_hint_locked(struct realm_gpu_task *task);
-static void local_hint_commands(struct realm_gpu_task *task, struct realm_gpu_group *group,
-		struct realm_gpu_call *call);
+static void local_hint_commands(struct realm_gpu_task *task,
+				struct realm_gpu_group *group,
+				struct realm_gpu_call *call);
 
 static bool heap_context_busy(u64 context)
 {
@@ -139,7 +154,8 @@ static bool heap_range_busy(const struct realm_gpu_call *call)
 		if (va < heap->base + heap->bytes && heap->base < va + bytes)
 			return true;
 		list_for_each_entry(chunk, &heap->chunks, link)
-			if (va < chunk->base + chunk->bytes && chunk->base < va + bytes)
+			if (va < chunk->base + chunk->bytes &&
+			    chunk->base < va + bytes)
 				return true;
 	}
 	return false;
@@ -148,12 +164,18 @@ static bool heap_range_busy(const struct realm_gpu_call *call)
 static int private_status(u64 status)
 {
 	switch (status) {
-	case 0: return 0;
-	case PRIVATE_STATUS_INPUT: return -EINVAL;
-	case PRIVATE_STATUS_STATE: return -EBUSY;
-	case PRIVATE_STATUS_FULL: return -ENOSPC;
-	case PRIVATE_STATUS_INCOMPLETE: return -EAGAIN;
-	default: return -EIO;
+	case 0:
+		return 0;
+	case PRIVATE_STATUS_INPUT:
+		return -EINVAL;
+	case PRIVATE_STATUS_STATE:
+		return -EBUSY;
+	case PRIVATE_STATUS_FULL:
+		return -ENOSPC;
+	case PRIVATE_STATUS_INCOMPLETE:
+		return -EAGAIN;
+	default:
+		return -EIO;
 	}
 }
 
@@ -235,14 +257,16 @@ static void reap_tasks(void)
 	struct realm_gpu_task *task, *next;
 
 	list_for_each_entry_safe(task, next, &private_tasks, link) {
-		struct realm_gpu_call cancel = { .operation = REALM_GPU_TASK_CANCEL,
-			.handle = task->handle };
+		struct realm_gpu_call cancel = { .operation =
+							 REALM_GPU_TASK_CANCEL,
+						 .handle = task->handle };
 		int ret;
 
 		if (!task->abandoned)
 			continue;
 		ret = gpu_call_locked(&cancel, NULL);
-		if (!ret && (!cancel.status || cancel.status == PRIVATE_STATUS_INPUT)) {
+		if (!ret &&
+		    (!cancel.status || cancel.status == PRIVATE_STATUS_INPUT)) {
 			list_del(&task->link);
 			task_drop_hint_locked(task);
 			kfree(task);
@@ -260,10 +284,12 @@ static void reap_groups(void)
 	struct realm_gpu_group *group, *next;
 
 	list_for_each_entry_safe(group, next, &private_groups, link) {
-		struct realm_gpu_call call = { .operation = REALM_GPU_GROUP_DESTROY,
-			.handle = group->handle };
+		struct realm_gpu_call call = { .operation =
+						       REALM_GPU_GROUP_DESTROY,
+					       .handle = group->handle };
 		unsigned int budget = DIV_ROUND_UP(REALM_GPU_CONTROL_MAX_PAGES,
-						  REALM_GPU_BATCH_PAGES) + 1;
+						   REALM_GPU_BATCH_PAGES) +
+				      1;
 		int ret;
 
 		if (!group->retired)
@@ -274,7 +300,8 @@ static void reap_groups(void)
 				break;
 			cond_resched();
 		} while (--budget);
-		if (!ret && (!call.status || call.status == PRIVATE_STATUS_INPUT)) {
+		if (!ret &&
+		    (!call.status || call.status == PRIVATE_STATUS_INPUT)) {
 			list_del(&group->link);
 			if (group->local_hint)
 				group->local_hint->abandoned = true;
@@ -305,10 +332,13 @@ static int unregister_bo(struct realm_gpu_bo *bo)
 {
 	struct realm_gpu_call call = {
 		.operation = bo->control ? REALM_GPU_CONTROL_DESTROY :
-			((bo->resident || bo->uncached) ? REALM_GPU_BO_RELEASE : REALM_GPU_BO_DESTROY),
+					   ((bo->resident || bo->uncached) ?
+						    REALM_GPU_BO_RELEASE :
+						    REALM_GPU_BO_DESTROY),
 		.handle = bo->handle,
 	};
-	unsigned long budget = DIV_ROUND_UP(bo->nr_pages, REALM_GPU_BATCH_PAGES) + 1;
+	unsigned long budget =
+		DIV_ROUND_UP(bo->nr_pages, REALM_GPU_BATCH_PAGES) + 1;
 	int ret;
 
 	if (!bo->handle)
@@ -332,8 +362,9 @@ static int unregister_bo(struct realm_gpu_bo *bo)
 static int seal_bo_locked(struct realm_gpu_bo *bo)
 {
 	struct realm_gpu_call call = { .operation = REALM_GPU_BO_SEAL,
-		.handle = bo->handle };
-	unsigned long budget = DIV_ROUND_UP(bo->nr_pages, REALM_GPU_BATCH_PAGES);
+				       .handle = bo->handle };
+	unsigned long budget =
+		DIV_ROUND_UP(bo->nr_pages, REALM_GPU_BATCH_PAGES);
 	u64 previous = 0;
 	int ret;
 
@@ -346,7 +377,8 @@ static int seal_bo_locked(struct realm_gpu_bo *bo)
 		if (ret && ret != -EAGAIN)
 			return ret;
 		if (call.result[1] || call.result[2] || call.result[3] ||
-		    call.result[0] <= previous || call.result[0] > bo->nr_pages ||
+		    call.result[0] <= previous ||
+		    call.result[0] > bo->nr_pages ||
 		    call.result[0] - previous > REALM_GPU_BATCH_PAGES ||
 		    (!ret && call.result[0] != bo->nr_pages) ||
 		    (ret == -EAGAIN && call.result[0] == bo->nr_pages))
@@ -373,8 +405,8 @@ static void reap_backing(unsigned int budget)
 
 	/* Rotate all entries so busy/active BOs cannot starve later orphans. */
 	while (budget-- && !list_empty(&private_bos)) {
-		struct realm_gpu_bo *bo = list_first_entry(&private_bos,
-							 struct realm_gpu_bo, link);
+		struct realm_gpu_bo *bo = list_first_entry(
+			&private_bos, struct realm_gpu_bo, link);
 
 		list_move_tail(&bo->link, &private_bos);
 		if (!refcount_read(&bo->refs) && !unregister_bo(bo)) {
@@ -389,8 +421,10 @@ static void reap_contexts(void)
 	struct realm_gpu_context *context, *next;
 
 	list_for_each_entry_safe(context, next, &private_contexts, link) {
-		struct realm_gpu_call call = { .operation = REALM_GPU_CONTEXT_DESTROY,
-			.handle = context->handle };
+		struct realm_gpu_call call = {
+			.operation = REALM_GPU_CONTEXT_DESTROY,
+			.handle = context->handle
+		};
 
 		if (context->retired && !heap_context_busy(context->handle) &&
 		    !gpu_call_locked(&call, NULL) && !call.status) {
@@ -415,7 +449,7 @@ EXPORT_SYMBOL_GPL(realm_gpu_reap_private);
 struct realm_gpu_context *realm_gpu_context_create(u64 channel)
 {
 	struct realm_gpu_call call = { .operation = REALM_GPU_CONTEXT_CREATE,
-		.handle = channel };
+				       .handle = channel };
 	struct realm_gpu_context *context;
 	int ret;
 
@@ -463,11 +497,12 @@ void realm_gpu_context_put(struct realm_gpu_context *context)
 }
 EXPORT_SYMBOL_GPL(realm_gpu_context_put);
 
-struct realm_gpu_group *realm_gpu_group_create(struct realm_gpu_context *context,
-					     u64 channel, u32 streams)
+struct realm_gpu_group *
+realm_gpu_group_create(struct realm_gpu_context *context, u64 channel,
+		       u32 streams)
 {
 	struct realm_gpu_call call = { .operation = REALM_GPU_GROUP_CREATE,
-		.args = { channel, streams } };
+				       .args = { channel, streams } };
 	struct realm_gpu_group *group;
 	int ret;
 
@@ -486,8 +521,9 @@ struct realm_gpu_group *realm_gpu_group_create(struct realm_gpu_context *context
 	ret = gpu_call_locked(&call, NULL);
 	if (!ret)
 		ret = private_status(call.status);
-	if (!ret && (!call.result[0] || call.result[1] != streams ||
-	    !call.result[3] || call.result[3] > REALM_GPU_CONTROL_MAX_PAGES))
+	if (!ret &&
+	    (!call.result[0] || call.result[1] != streams || !call.result[3] ||
+	     call.result[3] > REALM_GPU_CONTROL_MAX_PAGES))
 		ret = -EPROTO;
 	if (call.result[0]) {
 		/* CREATE can fail after reserving a quarantined cleanup handle. */
@@ -517,10 +553,11 @@ u64 realm_gpu_group_handle(const struct realm_gpu_group *group)
 EXPORT_SYMBOL_GPL(realm_gpu_group_handle);
 
 int realm_gpu_group_configure(struct realm_gpu_group *group, u64 channel,
-			      const struct realm_gpu_queue_config *queues, u32 count)
+			      const struct realm_gpu_queue_config *queues,
+			      u32 count)
 {
 	struct realm_gpu_call call = { .operation = REALM_GPU_GROUP_CONFIGURE,
-		.args = { 0, channel, count } };
+				       .args = { 0, channel, count } };
 	struct page *snapshot;
 	int ret;
 
@@ -540,7 +577,7 @@ int realm_gpu_group_configure(struct realm_gpu_group *group, u64 channel,
 		if (!ret)
 			ret = private_status(call.status);
 		if (!ret && (call.result[0] != count || !call.result[1] ||
-		    call.result[1] > REALM_GPU_CONTROL_MAX_PAGES))
+			     call.result[1] > REALM_GPU_CONTROL_MAX_PAGES))
 			ret = -EPROTO;
 	}
 	mutex_unlock(&gpu_lock);
@@ -548,6 +585,42 @@ int realm_gpu_group_configure(struct realm_gpu_group *group, u64 channel,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(realm_gpu_group_configure);
+
+int realm_gpu_group_unusable(struct realm_gpu_group *group, u64 channel,
+			     u32 streams, bool *unusable)
+{
+	struct realm_gpu_call call = { .operation = REALM_GPU_GROUP_INSPECT,
+				       .args = { channel } };
+	int ret = -EINVAL;
+
+	if (!is_realm_world() || !group || !channel || !unusable || !streams ||
+	    streams > REALM_GPU_MAX_GROUP_STREAMS)
+		return ret;
+	mutex_lock(&gpu_lock);
+	if (group->retired || !managed_group(group->handle))
+		goto out;
+	call.handle = group->handle;
+	ret = gpu_call_locked(&call, NULL);
+	if (!ret)
+		ret = private_status(call.status);
+	if (ret)
+		goto out;
+	/* GROUP_INSPECT authenticates the actual owner and channel peer. These
+	 * are RMM lifecycle states, not DRM flag bits or device completion proof.
+	 */
+	ret = -EPROTO;
+	if (call.result[0] < 1 || call.result[0] > 6 ||
+	    call.result[1] != streams || !call.result[2] ||
+	    call.result[2] > (u64)REALM_GPU_CONTROL_MAX_PAGES * PAGE_SIZE ||
+	    call.result[3] > REALM_GPU_CONTROL_MAX_PAGES)
+		goto out;
+	*unusable = call.result[0] == 2 || call.result[0] == 3;
+	ret = 0;
+out:
+	mutex_unlock(&gpu_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(realm_gpu_group_unusable);
 
 void realm_gpu_group_put(struct realm_gpu_group *group)
 {
@@ -563,11 +636,17 @@ void realm_gpu_group_put(struct realm_gpu_group *group)
 }
 EXPORT_SYMBOL_GPL(realm_gpu_group_put);
 
-struct realm_gpu_task *realm_gpu_task_stage(struct realm_gpu_group *group, u64 channel,
-				 const struct realm_gpu_task_command *commands, u32 count, bool delegate)
+struct realm_gpu_task *
+realm_gpu_task_stage(struct realm_gpu_group *group, u64 channel,
+		     const struct realm_gpu_task_command *commands, u32 count,
+		     bool delegate)
 {
-	struct realm_gpu_call call = { .operation = REALM_GPU_TASK_STAGE_BATCH,
-		.args = { 0, channel, count, REALM_GPU_TASK_DEFERRED } };
+	struct realm_gpu_call call = {
+		.operation = REALM_GPU_TASK_STAGE_BATCH,
+		.args = { 0, channel, count,
+			  REALM_GPU_TASK_DEFERRED |
+				  REALM_GPU_TASK_MAPPING_VERSION }
+	};
 	struct realm_gpu_task *task;
 	struct page *snapshot;
 	u32 mask = 0;
@@ -591,8 +670,9 @@ struct realm_gpu_task *realm_gpu_task_stage(struct realm_gpu_group *group, u64 c
 
 	ret = -EINVAL;
 	for (u32 i = 0; i < count; i++) {
-		if (input[i].queue >= REALM_GPU_MAX_GROUP_STREAMS || input[i].pad ||
-		    !IS_ALIGNED(input[i].start, 64) || !IS_ALIGNED(input[i].bytes, 8) ||
+		if (input[i].queue >= REALM_GPU_MAX_GROUP_STREAMS ||
+		    input[i].pad || !IS_ALIGNED(input[i].start, 64) ||
+		    !IS_ALIGNED(input[i].bytes, 8) ||
 		    ((input[i].start == 0) != (input[i].bytes == 0)))
 			goto out_snapshot;
 		mask |= 1U << input[i].queue;
@@ -627,7 +707,9 @@ struct realm_gpu_task *realm_gpu_task_stage(struct realm_gpu_group *group, u64 c
 		task->handle = call.result[0];
 		if (task->hint_bo)
 			group->local_hint_task = task->handle;
-		if (!task->handle || call.result[1] != count || call.result[2] != mask || call.result[3])
+		task->mapping_version = call.result[3];
+		if (!task->handle || call.result[1] != count ||
+		    call.result[2] != mask)
 			ret = -EPROTO;
 		if (task->handle) {
 			list_add_tail(&task->link, &private_tasks);
@@ -681,7 +763,8 @@ int realm_gpu_task_cancel_unprepared(struct realm_gpu_task *task)
 	 * published control state. Proxy errors alone cannot authorize a retry.
 	 * Keep the wrapper/token on any uncertain or malformed reply.
 	 */
-	if (call.result[0] || call.result[1] || call.result[2] || call.result[3]) {
+	if (call.result[0] || call.result[1] || call.result[2] ||
+	    call.result[3]) {
 		ret = -EPROTO;
 		goto out;
 	}
@@ -700,13 +783,19 @@ static int task_call(struct realm_gpu_task *task, u32 operation, u64 members,
 	struct realm_gpu_call call = { .operation = operation };
 	int ret;
 
-	if (!task || !result || (operation != REALM_GPU_TASK_READY &&
-	    operation != REALM_GPU_TASK_READY_PUBLISH &&
-	    operation != REALM_GPU_TASK_READY_LAUNCH &&
-	    operation != REALM_GPU_TASK_COMPLETE && operation != REALM_GPU_TASK_RETURN &&
-	    operation != REALM_GPU_TASK_RETIRE && operation != REALM_GPU_TASK_PROGRESS &&
-	    operation != REALM_GPU_TASK_PUBLISH && operation != REALM_GPU_TASK_RECLAIM &&
-	    operation != REALM_GPU_TASK_FINISH))
+	if (!task || !result ||
+	    (operation != REALM_GPU_TASK_READY &&
+	     operation != REALM_GPU_TASK_READY_PUBLISH &&
+	     operation != REALM_GPU_TASK_READY_LAUNCH &&
+	     operation != REALM_GPU_TASK_DISPATCH_LIVE &&
+	     operation != REALM_GPU_TASK_COMPLETE &&
+	     operation != REALM_GPU_TASK_RETURN &&
+	     operation != REALM_GPU_TASK_RETIRE &&
+	     operation != REALM_GPU_TASK_PROGRESS &&
+	     operation != REALM_GPU_TASK_PUBLISH &&
+	     operation != REALM_GPU_TASK_RECLAIM &&
+	     operation != REALM_GPU_TASK_FINISH &&
+	     operation != REALM_GPU_TASK_OBSERVER_ARM))
 		return -EINVAL;
 	memset(result, 0, sizeof(*result));
 	mutex_lock(&gpu_lock);
@@ -716,6 +805,8 @@ static int task_call(struct realm_gpu_task *task, u32 operation, u64 members,
 	}
 	call.handle = task->handle;
 	call.args[0] = task->channel;
+	if (operation == REALM_GPU_TASK_DISPATCH_LIVE)
+		call.args[1] = task->mapping_version;
 	if (operation == REALM_GPU_TASK_PUBLISH) {
 		if (!task->count || task->count > REALM_GPU_TASK_BATCH_MAX ||
 		    (members & ~((1ULL << task->count) - 1))) {
@@ -731,12 +822,40 @@ static int task_call(struct realm_gpu_task *task, u32 operation, u64 members,
 	if (!ret || ret == -EAGAIN) {
 		bool complete = !ret;
 
-		if (operation == REALM_GPU_TASK_PROGRESS || operation == REALM_GPU_TASK_PUBLISH) {
-			if (!task->count || task->count > REALM_GPU_TASK_BATCH_MAX ||
-			    call.result[1] != task->count || call.result[2] != task->queue_mask ||
-			    call.result[3] || (call.result[0] & ~((1ULL << task->count) - 1)) ||
+		if (operation == REALM_GPU_TASK_OBSERVER_ARM) {
+			if (ret || call.result[0] != 64U ||
+			    call.result[1] != task->queue || call.result[2] ||
+			    call.result[3]) {
+				ret = -EPROTO;
+				goto out;
+			}
+			*result = call;
+			goto out; /* Observation credit never retires or releases. */
+		}
+		if (operation == REALM_GPU_TASK_DISPATCH_LIVE) {
+			if (ret || call.result[2] || call.result[3] ||
+			    (call.result[0] == 0 ?
+				     call.result[1] != 0 :
+				     ((call.result[0] != 4 &&
+				       call.result[0] != 5) ||
+				      call.result[1] != task->queue))) {
+				ret = -EPROTO;
+				goto out;
+			}
+			*result = call;
+			goto out; /* A miss/acceptance never retires the task. */
+		}
+		if (operation == REALM_GPU_TASK_PROGRESS ||
+		    operation == REALM_GPU_TASK_PUBLISH) {
+			if (!task->count ||
+			    task->count > REALM_GPU_TASK_BATCH_MAX ||
+			    call.result[1] != task->count ||
+			    call.result[2] != task->queue_mask ||
+			    call.result[3] ||
+			    (call.result[0] & ~((1ULL << task->count) - 1)) ||
 			    (ret == -EAGAIN && call.result[0]) ||
-			    (operation == REALM_GPU_TASK_PUBLISH && (ret || call.result[0] != members))) {
+			    (operation == REALM_GPU_TASK_PUBLISH &&
+			     (ret || call.result[0] != members))) {
 				ret = -EPROTO;
 				goto out;
 			}
@@ -747,10 +866,14 @@ static int task_call(struct realm_gpu_task *task, u32 operation, u64 members,
 		 * incomplete RETIRE needs positive scrub progress; success still
 		 * requires the exact completion flag, queue and bounded reply.
 		 */
-		if (call.result[0] != complete || call.result[1] != task->queue ||
+		if (call.result[0] != complete ||
+		    call.result[1] != task->queue ||
 		    (operation == REALM_GPU_TASK_FINISH ?
-		     (call.result[3] > 1 || (complete && call.result[3])) : call.result[3]) ||
-		    ((operation == REALM_GPU_TASK_COMPLETE || operation == REALM_GPU_TASK_RECLAIM ||
+			     (call.result[3] > 1 ||
+			      (complete && call.result[3])) :
+			     call.result[3]) ||
+		    ((operation == REALM_GPU_TASK_COMPLETE ||
+		      operation == REALM_GPU_TASK_RECLAIM ||
 		      operation == REALM_GPU_TASK_FINISH) &&
 		     call.result[2]) ||
 		    (operation == REALM_GPU_TASK_RETIRE &&
@@ -760,8 +883,10 @@ static int task_call(struct realm_gpu_task *task, u32 operation, u64 members,
 			goto out;
 		}
 		*result = call;
-		if ((operation == REALM_GPU_TASK_RETIRE || operation == REALM_GPU_TASK_RECLAIM ||
-		     operation == REALM_GPU_TASK_FINISH) && complete) {
+		if ((operation == REALM_GPU_TASK_RETIRE ||
+		     operation == REALM_GPU_TASK_RECLAIM ||
+		     operation == REALM_GPU_TASK_FINISH) &&
+		    complete) {
 			list_del(&task->link);
 			task_drop_hint_locked(task);
 			task->handle = 0;
@@ -773,7 +898,7 @@ out:
 }
 
 int realm_gpu_task_call(struct realm_gpu_task *task, u32 operation,
-		       struct realm_gpu_call *result)
+			struct realm_gpu_call *result)
 {
 	if (operation == REALM_GPU_TASK_PUBLISH)
 		return -EINVAL;
@@ -810,21 +935,23 @@ int realm_gpu_private_call(struct realm_gpu_call *call)
 	if (!is_realm_world())
 		return -EOPNOTSUPP;
 	if (!call || call->operation > REALM_GPU_MAX_OPERATION ||
+	    call->operation == REALM_GPU_MAP_BEGIN ||
 	    call->operation == REALM_GPU_BO_APPEND ||
 	    call->operation == REALM_GPU_CONTROL_APPEND ||
 	    call->operation == REALM_GPU_GROUP_CONFIGURE ||
-	    call->operation == REALM_GPU_TASK_STAGE ||
 	    call->operation == REALM_GPU_TASK_STAGE_BATCH ||
 	    call->operation == REALM_GPU_TASK_STAGE_HINT ||
 	    call->operation == REALM_GPU_TASK_CANCEL ||
 	    call->operation == REALM_GPU_TASK_READY ||
 	    call->operation == REALM_GPU_TASK_READY_PUBLISH ||
 	    call->operation == REALM_GPU_TASK_READY_LAUNCH ||
+	    call->operation == REALM_GPU_TASK_DISPATCH_LIVE ||
 	    call->operation == REALM_GPU_TASK_RETURN ||
 	    call->operation == REALM_GPU_TASK_RETIRE ||
 	    call->operation == REALM_GPU_TASK_COMPLETE ||
 	    call->operation == REALM_GPU_TASK_RECLAIM ||
 	    call->operation == REALM_GPU_TASK_FINISH ||
+	    call->operation == REALM_GPU_TASK_OBSERVER_ARM ||
 	    call->operation == REALM_GPU_TASK_PROGRESS ||
 	    call->operation == REALM_GPU_TASK_PUBLISH ||
 	    call->operation == REALM_GPU_TASK_HEAP_EVENT ||
@@ -837,10 +964,13 @@ int realm_gpu_private_call(struct realm_gpu_call *call)
 	if (heap_range_busy(call))
 		ret = -EBUSY;
 	else if (((call->operation == REALM_GPU_BO_DESTROY ||
-	      call->operation == REALM_GPU_BO_RELEASE ||
-	      call->operation == REALM_GPU_CONTROL_DESTROY) && managed_handle(call->handle)) ||
-	    (call->operation == REALM_GPU_CONTEXT_DESTROY && managed_context(call->handle)) ||
-	    (call->operation == REALM_GPU_GROUP_DESTROY && managed_group(call->handle)))
+		   call->operation == REALM_GPU_BO_RELEASE ||
+		   call->operation == REALM_GPU_CONTROL_DESTROY) &&
+		  managed_handle(call->handle)) ||
+		 (call->operation == REALM_GPU_CONTEXT_DESTROY &&
+		  managed_context(call->handle)) ||
+		 (call->operation == REALM_GPU_GROUP_DESTROY &&
+		  managed_group(call->handle)))
 		ret = -EBUSY;
 	else
 		ret = gpu_call_locked(call, NULL);
@@ -860,16 +990,22 @@ int realm_gpu_private_call_checked(struct realm_gpu_call *call)
 
 	ret = ret ?: private_status(call->status);
 	if (ret && call)
-		pr_warn_ratelimited("realm-gpu: checked operation=%llu status=%llu error=%d\n",
-				    call->operation, call->status, ret);
+		pr_warn_ratelimited(
+			"realm-gpu: checked operation=%llu status=%llu error=%d\n",
+			call->operation, call->status, ret);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(realm_gpu_private_call_checked);
 
-static struct realm_gpu_bo *private_bo_alloc(u64 channel, u64 bytes, u32 access, bool control)
+static struct realm_gpu_bo *private_bo_alloc(u64 channel, u64 bytes, u32 access,
+					     bool control)
 {
-	struct realm_gpu_call call = { .operation = control ? REALM_GPU_CONTROL_CREATE : REALM_GPU_BO_CREATE,
-		.handle = channel, .args = { bytes, access } };
+	struct realm_gpu_call call = {
+		.operation = control ? REALM_GPU_CONTROL_CREATE :
+				       REALM_GPU_BO_CREATE,
+		.handle = channel,
+		.args = { bytes, access }
+	};
 	struct realm_gpu_bo *bo;
 	struct page *list;
 	u64 *ipas;
@@ -881,8 +1017,10 @@ static struct realm_gpu_bo *private_bo_alloc(u64 channel, u64 bytes, u32 access,
 	if (!bytes || !PAGE_ALIGNED(bytes) ||
 	    bytes / PAGE_SIZE > PRIVATE_MAX_PAGES ||
 	    (!control && (!channel || !(access & REALM_GPU_READ) ||
-	     (access & ~(REALM_GPU_READ | REALM_GPU_WRITE | REALM_GPU_EXEC)))) ||
-	    (control && (channel || access || bytes / PAGE_SIZE > REALM_GPU_CONTROL_MAX_PAGES)))
+			  (access & ~(REALM_GPU_READ | REALM_GPU_WRITE |
+				      REALM_GPU_EXEC)))) ||
+	    (control && (channel || access ||
+			 bytes / PAGE_SIZE > REALM_GPU_CONTROL_MAX_PAGES)))
 		return ERR_PTR(-EINVAL);
 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (!bo)
@@ -917,14 +1055,16 @@ static struct realm_gpu_bo *private_bo_alloc(u64 channel, u64 bytes, u32 access,
 		ret = -EPROTO;
 		goto unlock;
 	}
-	for (offset = 0; offset < bo->nr_pages; offset += REALM_GPU_BATCH_PAGES) {
+	for (offset = 0; offset < bo->nr_pages;
+	     offset += REALM_GPU_BATCH_PAGES) {
 		unsigned long count = min(bo->nr_pages - offset,
-					 (unsigned long)REALM_GPU_BATCH_PAGES);
+					  (unsigned long)REALM_GPU_BATCH_PAGES);
 
 		for (index = 0; index < count; index++)
 			ipas[index] = page_to_phys(bo->pages[offset + index]);
-		call = (struct realm_gpu_call) {
-			.operation = control ? REALM_GPU_CONTROL_APPEND : REALM_GPU_BO_APPEND,
+		call = (struct realm_gpu_call){
+			.operation = control ? REALM_GPU_CONTROL_APPEND :
+					       REALM_GPU_BO_APPEND,
 			.handle = bo->handle,
 			.args = { 0, count, offset * PAGE_SIZE },
 		};
@@ -944,7 +1084,8 @@ unlock:
 	if (unregister_bo(bo)) {
 		refcount_set(&bo->refs, 0);
 		list_add_tail(&bo->link, &private_bos);
-		pr_err("realm-gpu: retained failed registration handle=%llx\n", bo->handle);
+		pr_err("realm-gpu: retained failed registration handle=%llx\n",
+		       bo->handle);
 		bo = NULL;
 	}
 	mutex_unlock(&gpu_lock);
@@ -977,6 +1118,10 @@ int realm_gpu_bo_set_uncached(struct realm_gpu_bo *bo)
 	call.handle = bo->handle;
 	budget = DIV_ROUND_UP(bo->nr_pages, REALM_GPU_BATCH_PAGES);
 	mutex_lock(&gpu_lock);
+	if (bo->uncached_complete) {
+		mutex_unlock(&gpu_lock);
+		return 0;
+	}
 	bo->uncached = true;
 	do {
 		ret = gpu_call_locked(&call, NULL);
@@ -986,7 +1131,8 @@ int realm_gpu_bo_set_uncached(struct realm_gpu_bo *bo)
 		if (ret && ret != -EAGAIN)
 			break;
 		if (call.result[1] || call.result[2] || call.result[3] ||
-		    call.result[0] <= previous || call.result[0] > bo->nr_pages ||
+		    call.result[0] <= previous ||
+		    call.result[0] > bo->nr_pages ||
 		    call.result[0] - previous > REALM_GPU_BATCH_PAGES ||
 		    (!ret && call.result[0] != bo->nr_pages) ||
 		    (ret == -EAGAIN && call.result[0] == bo->nr_pages)) {
@@ -998,10 +1144,107 @@ int realm_gpu_bo_set_uncached(struct realm_gpu_bo *bo)
 			break;
 		cond_resched();
 	} while (--budget);
+	if (!ret)
+		bo->uncached_complete = true;
 	mutex_unlock(&gpu_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(realm_gpu_bo_set_uncached);
+
+/* The cache is private to one DRM file and holds at most one 256 MiB BO.
+ * Only NO_MMAP callers use it. Old mappings/jobs must first disappear under
+ * the normal reference protocol and RMM must independently confirm idle.
+ */
+static void bo_cache_put(struct realm_gpu_bo_cache *cache)
+{
+	if (cache && refcount_dec_and_test(&cache->refs))
+		kfree(cache);
+}
+
+static bool bo_idle_locked(struct realm_gpu_bo *bo)
+{
+	struct realm_gpu_call call = { .operation = REALM_GPU_BO_IDLE,
+				       .handle = bo->handle };
+
+	return !gpu_call_locked(&call, NULL) && !call.status &&
+	       call.result[0] == bo->nr_pages * PAGE_SIZE &&
+	       !(call.result[1] | call.result[2] | call.result[3]);
+}
+
+struct realm_gpu_bo_cache *realm_gpu_bo_cache_create(u64 channel, u32 access)
+{
+	struct realm_gpu_bo_cache *cache = kzalloc(sizeof(*cache), GFP_KERNEL);
+
+	if (cache) {
+		refcount_set(&cache->refs, 1);
+		cache->channel = channel;
+		cache->access = access;
+	}
+	return cache;
+}
+EXPORT_SYMBOL_GPL(realm_gpu_bo_cache_create);
+
+void realm_gpu_bo_cache_close(struct realm_gpu_bo_cache *cache)
+{
+	struct realm_gpu_bo *bo;
+
+	if (!cache)
+		return;
+	mutex_lock(&gpu_lock);
+	cache->closing = true;
+	pr_info("realm-gpu: BO_CACHE hits=%llu misses=%llu rejected=%llu\n",
+		cache->hits, cache->misses, cache->rejected);
+	bo = cache->idle;
+	cache->idle = NULL;
+	mutex_unlock(&gpu_lock);
+	realm_gpu_bo_put(bo);
+	bo_cache_put(cache);
+}
+EXPORT_SYMBOL_GPL(realm_gpu_bo_cache_close);
+
+struct realm_gpu_bo *realm_gpu_bo_alloc_cached(struct realm_gpu_bo_cache *cache,
+					       u64 bytes)
+{
+	struct realm_gpu_bo *bo;
+	unsigned long index;
+	bool reuse;
+
+	mutex_lock(&gpu_lock);
+	bo = cache->idle;
+	cache->idle = NULL;
+	reuse = bo && !cache->closing && bo->nr_pages * PAGE_SIZE == bytes &&
+		bo_idle_locked(bo);
+	cache->hits += reuse;
+	cache->misses += !reuse;
+	if (reuse) {
+		/* Preserve zero-filled allocation semantics, even within one file.
+		 * RMM's NC Stage-2 covers the kernel alias; no WB alias is created.
+		 * Recheck the trusted idle condition BEFORE touching old contents.
+		 */
+		for (index = 0; index < bo->nr_pages; index++) {
+			clear_highpage(bo->pages[index]);
+			cond_resched();
+		}
+		/* The subsequent mapping/task handoff retains its normal barriers. */
+		wmb();
+	}
+	mutex_unlock(&gpu_lock);
+	if (!reuse) {
+		realm_gpu_bo_put(bo);
+		bo = private_bo_alloc(cache->channel, bytes, cache->access,
+				      false);
+		if (IS_ERR(bo))
+			return bo;
+	}
+	mutex_lock(&gpu_lock);
+	if (!cache->closing && bytes >= SZ_1M && bytes <= SZ_256M) {
+		refcount_inc(&cache->refs);
+		bo->cache = cache;
+	}
+	mutex_unlock(&gpu_lock);
+	return bo;
+}
+EXPORT_SYMBOL_GPL(realm_gpu_bo_alloc_cached);
 
 struct realm_gpu_bo *realm_gpu_control_alloc(u64 bytes)
 {
@@ -1011,6 +1254,8 @@ EXPORT_SYMBOL_GPL(realm_gpu_control_alloc);
 
 void realm_gpu_bo_put(struct realm_gpu_bo *bo)
 {
+	struct realm_gpu_bo_cache *cache;
+
 	if (!bo)
 		return;
 	mutex_lock(&gpu_lock);
@@ -1018,6 +1263,17 @@ void realm_gpu_bo_put(struct realm_gpu_bo *bo)
 		mutex_unlock(&gpu_lock);
 		return;
 	}
+	cache = bo->cache;
+	bo->cache = NULL;
+	if (cache && !cache->closing && !cache->idle && bo_idle_locked(bo)) {
+		refcount_set(&bo->refs, 1);
+		cache->idle = bo;
+		mutex_unlock(&gpu_lock);
+		bo_cache_put(cache);
+		return;
+	}
+	if (cache)
+		cache->rejected++;
 	if (!unregister_bo(bo)) {
 		list_del(&bo->link);
 		free_backing(bo);
@@ -1026,6 +1282,7 @@ void realm_gpu_bo_put(struct realm_gpu_bo *bo)
 			bo->handle, bo->nr_pages);
 	}
 	mutex_unlock(&gpu_lock);
+	bo_cache_put(cache);
 }
 EXPORT_SYMBOL_GPL(realm_gpu_bo_put);
 
@@ -1043,7 +1300,8 @@ int realm_gpu_context_set_va_split(struct realm_gpu_context *context, u64 start)
 {
 	int ret = -EINVAL;
 
-	if (!context || !start || !PAGE_ALIGNED(start) || start >= PRIVATE_GPU_VA_END)
+	if (!context || !start || !PAGE_ALIGNED(start) ||
+	    start >= PRIVATE_GPU_VA_END)
 		return ret;
 	mutex_lock(&gpu_lock);
 	if (!context->retired && managed_context(context->handle) &&
@@ -1062,31 +1320,226 @@ u64 realm_gpu_context_user_va_range(const struct realm_gpu_context *context)
 }
 EXPORT_SYMBOL_GPL(realm_gpu_context_user_va_range);
 
-static bool heap_unmap_range_locked(u64 context, struct realm_gpu_bo *bo, u64 base,
-		u32 attempted, u32 *cursor, unsigned int *budget)
+int realm_gpu_context_mapping_version(struct realm_gpu_context *context,
+				      u64 *version)
+{
+	struct realm_gpu_call call = { .operation = REALM_GPU_MAPPING_VERSION };
+	int ret = -EINVAL;
+
+	if (!context || !version || !is_realm_world())
+		return ret;
+	mutex_lock(&gpu_lock);
+	if (context->retired || !managed_context(context->handle))
+		goto out;
+	ret = -EIO;
+	if (context->map_failed)
+		goto out;
+	call.handle = context->handle;
+	ret = gpu_call_locked(&call, NULL);
+	if (!ret)
+		ret = private_status(call.status);
+	if (!ret && (call.result[1] || call.result[2] || call.result[3]))
+		ret = -EPROTO;
+	if (!ret)
+		*version = call.result[0];
+out:
+	mutex_unlock(&gpu_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(realm_gpu_context_mapping_version);
+
+/* STAGE acquired the RMM mapping hold before returning this version. No
+ * extra RSI is needed; malformed local context state must still block launch.
+ */
+int realm_gpu_task_mapping_version(struct realm_gpu_context *context,
+				   struct realm_gpu_task *task, u64 *version)
+{
+	int ret = -EINVAL;
+
+	if (!context || !task || !version || !is_realm_world())
+		return ret;
+	mutex_lock(&gpu_lock);
+	if (context->retired || !managed_context(context->handle) ||
+	    !managed_task(task->handle) || task->context != context->handle ||
+	    task->abandoned)
+		goto out;
+	ret = -EIO;
+	if (context->map_failed)
+		goto out;
+	*version = task->mapping_version;
+	ret = 0;
+out:
+	mutex_unlock(&gpu_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(realm_gpu_task_mapping_version);
+
+/* Caller owns the context and BO references and serializes its GPUVA view.
+ * Holding gpu_lock across bounded continuations also excludes local heap and
+ * diagnostic edits. RMM independently freezes execution and backing lifetime.
+ */
+int realm_gpu_context_map(struct realm_gpu_context *context,
+			  struct realm_gpu_bo *bo, u64 offset, u64 va,
+			  u64 bytes, u32 prot, u64 *version)
+{
+	struct realm_gpu_call call = { .operation = REALM_GPU_MAPPING_VERSION };
+	struct realm_gpu_map_request *request;
+	struct page *snapshot;
+	u64 base, token = 0, batches, steps;
+	int ret;
+
+	if (!is_realm_world() || !context || !version || !bytes ||
+	    !PAGE_ALIGNED(offset | va | bytes) ||
+	    bytes / PAGE_SIZE > PRIVATE_MAX_PAGES || (!bo && (offset || prot)))
+		return -EINVAL;
+	snapshot = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!snapshot)
+		return -ENOMEM;
+	mutex_lock(&gpu_lock);
+	ret = -EINVAL;
+	if (context->retired || !managed_context(context->handle) ||
+	    !context->heap_start || va >= context->heap_start ||
+	    bytes > context->heap_start - va ||
+	    (bo && (!managed_handle(bo->handle) || bo->control ||
+		    !refcount_read(&bo->refs))))
+		goto out;
+	ret = -EIO;
+	if (context->map_failed)
+		goto out;
+	ret = -EOVERFLOW;
+	if (context->map_request_id == U64_MAX)
+		goto out;
+	call.handle = context->handle;
+	ret = gpu_call_locked(&call, NULL);
+	if (!ret)
+		ret = private_status(call.status);
+	if (ret)
+		goto out;
+	ret = -EPROTO;
+	if (call.result[1] || call.result[2] || call.result[3] ||
+	    call.result[0] == U64_MAX)
+		goto out;
+	base = call.result[0];
+	request = page_address(snapshot);
+	*request = (struct realm_gpu_map_request){
+		.request_id = ++context->map_request_id,
+		.version = base,
+		.object = bo ? bo->handle : 0,
+		.offset = offset,
+		.iova = va,
+		.count = bytes / PAGE_SIZE,
+		.prot = prot,
+	};
+	call = (struct realm_gpu_call){ .operation = REALM_GPU_MAP_BEGIN,
+					.handle = context->handle };
+	ret = gpu_call_locked(&call, snapshot);
+	if (ret) {
+		context->map_failed = true;
+		goto out;
+	}
+	if (call.status != PRIVATE_STATUS_INCOMPLETE) {
+		ret = private_status(call.status) ?: -EPROTO;
+		goto out;
+	}
+	token = call.result[0];
+	ret = -EPROTO;
+	if (!token || call.result[1] != base || call.result[2] ||
+	    call.result[3] != REALM_GPU_MAP_RESERVE)
+		goto abort;
+	batches = DIV_ROUND_UP(request->count, REALM_GPU_BATCH_PAGES);
+	steps = 2 * batches + 1;
+	for (u64 sequence = 0; sequence < steps; sequence++) {
+		u64 phase = sequence + 1 < batches     ? REALM_GPU_MAP_RESERVE :
+			    sequence + 1 < 2 * batches ? REALM_GPU_MAP_APPLY :
+			    sequence + 1 < steps       ? REALM_GPU_MAP_COMMIT :
+							 REALM_GPU_MAP_DONE;
+		bool committed = phase == REALM_GPU_MAP_DONE;
+
+		call = (struct realm_gpu_call){ .operation = REALM_GPU_MAP_STEP,
+						.handle = token,
+						.args = { sequence } };
+		ret = gpu_call_locked(&call, NULL);
+		if (ret)
+			goto abort;
+		if (call.status !=
+		    (committed ? 0 : PRIVATE_STATUS_INCOMPLETE)) {
+			ret = private_status(call.status) ?: -EPROTO;
+			goto abort;
+		}
+		if (call.result[0] != token ||
+		    call.result[1] != base + committed ||
+		    call.result[2] != sequence + 1 || call.result[3] != phase) {
+			ret = -EPROTO;
+			goto abort;
+		}
+		if (committed) {
+			*version = call.result[1];
+			ret = 0;
+			goto out;
+		}
+		cond_resched();
+	}
+	ret = -EPROTO;
+abort:
+	/* An uncertain/partly applied transaction must never enable another
+	 * task through this wrapper. RMM retains live resources independently.
+	 */
+	call = (struct realm_gpu_call){ .operation = REALM_GPU_MAP_ABORT,
+					.handle = token };
+	if (!token || gpu_call_locked(&call, NULL) || call.status ||
+	    call.result[0] != token || call.result[1] != base ||
+	    call.result[3] != REALM_GPU_MAP_ABORTED) {
+		/* A pre-edit reserve failure already discarded the transaction;
+		 * ABORT then reports FAILED. Only an unchanged authoritative, idle
+		 * version permits this wrapper to remain usable after that case.
+		 */
+		call = (struct realm_gpu_call){
+			.operation = REALM_GPU_MAPPING_VERSION,
+			.handle = context->handle
+		};
+		if (gpu_call_locked(&call, NULL) || call.status ||
+		    call.result[0] != base || call.result[1] ||
+		    call.result[2] || call.result[3])
+			context->map_failed = true;
+	}
+out:
+	mutex_unlock(&gpu_lock);
+	__free_page(snapshot);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(realm_gpu_context_map);
+
+static bool heap_unmap_range_locked(u64 context, struct realm_gpu_bo *bo,
+				    u64 base, u32 attempted, u32 *cursor,
+				    unsigned int *budget)
 {
 	while (*cursor < attempted && *budget) {
 		u32 count = min(attempted - *cursor, REALM_GPU_BATCH_PAGES);
-		struct realm_gpu_call call = { .operation = REALM_GPU_UNMAP_BO,
+		struct realm_gpu_call call = {
+			.operation = REALM_GPU_UNMAP_BO,
 			.handle = context,
 			.args = { bo->handle, (u64)*cursor * PAGE_SIZE,
-				base + (u64)*cursor * PAGE_SIZE, count } };
+				  base + (u64)*cursor * PAGE_SIZE, count }
+		};
 
 		int ret;
 
 		(*budget)--;
 		ret = gpu_call_locked(&call, NULL);
 
-		if (ret || call.status || call.result[0] != (u64)count * PAGE_SIZE ||
+		if (ret || call.status ||
+		    call.result[0] != (u64)count * PAGE_SIZE ||
 		    call.result[1] || call.result[2] || call.result[3]) {
-			struct realm_gpu_call query = { .operation = REALM_GPU_QUERY,
-				.handle = context };
+			struct realm_gpu_call query = {
+				.operation = REALM_GPU_QUERY, .handle = context
+			};
 
 			/* Trusted whole-device retirement clears every real PTE. An
 			 * ordinary closed channel/timeout is not this proof.
 			 */
-			if (gpu_call_locked(&query, NULL) || query.status || query.result[0] ||
-			    query.result[1] > 1 || query.result[2] || query.result[3] != 1)
+			if (gpu_call_locked(&query, NULL) || query.status ||
+			    query.result[0] || query.result[1] > 1 ||
+			    query.result[2] || query.result[3] != 1)
 				return false;
 			*cursor = attempted;
 			break;
@@ -1104,12 +1557,16 @@ static bool heap_unmap_locked(struct realm_gpu_heap *heap, unsigned int budget)
 	/* Allocation drops gpu_lock. Keep both the heap and its VA reservation
 	 * alive until the allocator reacquires it, including a concurrent put.
 	 */
-	if (heap->allocating || !heap_unmap_range_locked(heap->context, heap->bo,
-	    heap->base, heap->attempted_pages, &heap->unmap_cursor, &budget))
+	if (heap->allocating ||
+	    !heap_unmap_range_locked(heap->context, heap->bo, heap->base,
+				     heap->attempted_pages, &heap->unmap_cursor,
+				     &budget))
 		return false;
 	list_for_each_entry(chunk, &heap->chunks, link)
-		if (!heap_unmap_range_locked(heap->context, chunk->bo, chunk->base,
-		    chunk->attempted_pages, &chunk->unmap_cursor, &budget))
+		if (!heap_unmap_range_locked(heap->context, chunk->bo,
+					     chunk->base,
+					     chunk->attempted_pages,
+					     &chunk->unmap_cursor, &budget))
 			return false;
 	return true;
 }
@@ -1143,19 +1600,22 @@ static u64 heap_free_va_locked(u64 context, u64 start, u64 bytes)
 
 	do {
 		overlap = false;
-		if (base >= PRIVATE_GPU_VA_END || bytes > PRIVATE_GPU_VA_END - base)
+		if (base >= PRIVATE_GPU_VA_END ||
+		    bytes > PRIVATE_GPU_VA_END - base)
 			return 0;
 		end = base + bytes;
 		list_for_each_entry(heap, &private_heaps, link) {
 			if (heap->context != context)
 				continue;
-			if (base < heap->base + heap->bytes && heap->base < end) {
+			if (base < heap->base + heap->bytes &&
+			    heap->base < end) {
 				base = heap->base + heap->bytes;
 				overlap = true;
 				break;
 			}
 			list_for_each_entry(chunk, &heap->chunks, link) {
-				if (base >= chunk->base + chunk->bytes || chunk->base >= end)
+				if (base >= chunk->base + chunk->bytes ||
+				    chunk->base >= end)
 					continue;
 				base = chunk->base + chunk->bytes;
 				overlap = true;
@@ -1178,8 +1638,9 @@ static void reap_heaps(void)
 }
 
 struct realm_gpu_heap *realm_gpu_heap_create(struct realm_gpu_context *context,
-		u64 channel, u32 initial_chunks, u32 chunk_size, u32 max_chunks,
-		u32 target_in_flight)
+					     u64 channel, u32 initial_chunks,
+					     u32 chunk_size, u32 max_chunks,
+					     u32 target_in_flight)
 {
 	struct realm_gpu_heap *heap, *other;
 	struct realm_gpu_bo *bo;
@@ -1196,7 +1657,8 @@ struct realm_gpu_heap *realm_gpu_heap_create(struct realm_gpu_context *context,
 	heap = kzalloc(sizeof(*heap), GFP_KERNEL);
 	if (!heap)
 		return ERR_PTR(-ENOMEM);
-	bo = realm_gpu_bo_alloc(channel, bytes, REALM_GPU_READ | REALM_GPU_WRITE);
+	bo = realm_gpu_bo_alloc(channel, bytes,
+				REALM_GPU_READ | REALM_GPU_WRITE);
 	if (IS_ERR(bo)) {
 		kfree(heap);
 		return ERR_CAST(bo);
@@ -1212,7 +1674,8 @@ struct realm_gpu_heap *realm_gpu_heap_create(struct realm_gpu_context *context,
 	heap->target_in_flight = target_in_flight;
 	mutex_lock(&gpu_lock);
 	reap_heaps();
-	if (context->retired || !managed_context(context->handle) || !context->heap_start)
+	if (context->retired || !managed_context(context->handle) ||
+	    !context->heap_start)
 		goto out_unlock;
 	list_for_each_entry(other, &private_heaps, link)
 		if (other->context == heap->context)
@@ -1221,7 +1684,8 @@ struct realm_gpu_heap *realm_gpu_heap_create(struct realm_gpu_context *context,
 		ret = -ENOSPC;
 		goto out_unlock;
 	}
-	heap->base = heap_free_va_locked(heap->context, context->heap_start, bytes);
+	heap->base =
+		heap_free_va_locked(heap->context, context->heap_start, bytes);
 	if (!heap->base) {
 		ret = -ENOSPC;
 		goto out_unlock;
@@ -1232,21 +1696,29 @@ struct realm_gpu_heap *realm_gpu_heap_create(struct realm_gpu_context *context,
 	 */
 	for (u32 i = 0; i < initial_chunks; i++) {
 		u64 offset = PAGE_SIZE + (u64)i * chunk_size;
-		__le64 next = cpu_to_le64(i ?
-			(heap->base + offset - chunk_size) | (chunk_size >> PAGE_SHIFT) : 0);
+		__le64 next =
+			cpu_to_le64(i ? (heap->base + offset - chunk_size) |
+						    (chunk_size >> PAGE_SHIFT) :
+					0);
 
-		memcpy(page_address(bo->pages[offset >> PAGE_SHIFT]), &next, sizeof(next));
+		memcpy(page_address(bo->pages[offset >> PAGE_SHIFT]), &next,
+		       sizeof(next));
 	}
 	ret = seal_bo_locked(bo);
 	if (ret)
 		goto out_unlock;
 	list_add_tail(&heap->link, &private_heaps);
-	for (u32 first = 0; first < bo->nr_pages; ) {
-		u32 count = min_t(u64, bo->nr_pages - first, REALM_GPU_BATCH_PAGES);
-		struct realm_gpu_call map = { .operation = REALM_GPU_MAP,
-			.handle = heap->context, .args = { bo->handle, (u64)first * PAGE_SIZE,
-				heap->base + (u64)first * PAGE_SIZE, count,
-				REALM_GPU_READ | REALM_GPU_WRITE | REALM_GPU_CACHE } };
+	for (u32 first = 0; first < bo->nr_pages;) {
+		u32 count =
+			min_t(u64, bo->nr_pages - first, REALM_GPU_BATCH_PAGES);
+		struct realm_gpu_call map = {
+			.operation = REALM_GPU_MAP,
+			.handle = heap->context,
+			.args = { bo->handle, (u64)first * PAGE_SIZE,
+				  heap->base + (u64)first * PAGE_SIZE, count,
+				  REALM_GPU_READ | REALM_GPU_WRITE |
+					  REALM_GPU_CACHE }
+		};
 
 		/* A failed transport or sync can leave a real mapped prefix. Keep
 		 * its VA reserved until trusted unmap/reset, never just free the BO.
@@ -1255,8 +1727,8 @@ struct realm_gpu_heap *realm_gpu_heap_create(struct realm_gpu_context *context,
 		ret = gpu_call_locked(&map, NULL);
 		if (!ret)
 			ret = private_status(map.status);
-		if (!ret && (map.result[0] != (u64)count * PAGE_SIZE || map.result[1] ||
-		    map.result[2] || map.result[3]))
+		if (!ret && (map.result[0] != (u64)count * PAGE_SIZE ||
+			     map.result[1] || map.result[2] || map.result[3]))
 			ret = -EPROTO;
 		if (ret)
 			goto out_abandon;
@@ -1289,7 +1761,8 @@ EXPORT_SYMBOL_GPL(realm_gpu_heap_context_va);
 
 u64 realm_gpu_heap_first_chunk_va(const struct realm_gpu_heap *heap)
 {
-	return heap->base + PAGE_SIZE + (u64)(heap->initial_chunks - 1) * heap->chunk_size;
+	return heap->base + PAGE_SIZE +
+	       (u64)(heap->initial_chunks - 1) * heap->chunk_size;
 }
 EXPORT_SYMBOL_GPL(realm_gpu_heap_first_chunk_va);
 
@@ -1304,7 +1777,8 @@ void realm_gpu_heap_put(struct realm_gpu_heap *heap)
 	heap->abandoned = true;
 	budget = DIV_ROUND_UP(heap->attempted_pages, REALM_GPU_BATCH_PAGES);
 	list_for_each_entry(chunk, &heap->chunks, link)
-		budget += DIV_ROUND_UP(chunk->attempted_pages, REALM_GPU_BATCH_PAGES);
+		budget += DIV_ROUND_UP(chunk->attempted_pages,
+				       REALM_GPU_BATCH_PAGES);
 	if (heap_unmap_locked(heap, budget))
 		heap_forget_locked(heap);
 	reap_groups();
@@ -1335,7 +1809,7 @@ static void task_drop_hint_locked(struct realm_gpu_task *task)
 }
 
 int realm_gpu_group_local_hint(struct realm_gpu_group *group,
-		struct realm_gpu_context *context, u64 channel)
+			       struct realm_gpu_context *context, u64 channel)
 {
 	struct realm_gpu_heap *hint;
 	struct realm_gpu_bo *bo;
@@ -1346,13 +1820,14 @@ int realm_gpu_group_local_hint(struct realm_gpu_group *group,
 	if (!group || !context || !channel)
 		return -EINVAL;
 	ret = realm_gpu_private_call(&version);
-	if (ret || version.status || !(version.result[1] & REALM_GPU_CAP_TASK_STAGE_HINT))
+	if (ret || version.status ||
+	    !(version.result[1] & REALM_GPU_CAP_TASK_STAGE_HINT))
 		return ret ? ret : -EOPNOTSUPP;
 	hint = kzalloc(sizeof(*hint), GFP_KERNEL);
 	if (!hint)
 		return -ENOMEM;
 	bo = realm_gpu_bo_alloc(channel, PAGE_SIZE,
-		REALM_GPU_READ | REALM_GPU_WRITE);
+				REALM_GPU_READ | REALM_GPU_WRITE);
 	if (IS_ERR(bo)) {
 		kfree(hint);
 		return PTR_ERR(bo);
@@ -1368,11 +1843,13 @@ int realm_gpu_group_local_hint(struct realm_gpu_group *group,
 	mutex_lock(&gpu_lock);
 	if (context->retired || group->retired || group->local_hint ||
 	    group->context != context->handle || !context->heap_start ||
-	    !managed_context(context->handle) || !managed_group(group->handle)) {
+	    !managed_context(context->handle) ||
+	    !managed_group(group->handle)) {
 		ret = -EINVAL;
 		goto unlock;
 	}
-	hint->base = heap_free_va_locked(context->handle, context->heap_start, PAGE_SIZE);
+	hint->base = heap_free_va_locked(context->handle, context->heap_start,
+					 PAGE_SIZE);
 	if (!hint->base) {
 		ret = -ENOSPC;
 		goto unlock;
@@ -1388,7 +1865,7 @@ int realm_gpu_group_local_hint(struct realm_gpu_group *group,
 	if (!ret)
 		ret = private_status(map.status);
 	if (!ret && (map.result[0] != PAGE_SIZE || map.result[1] ||
-	    map.result[2] || map.result[3]))
+		     map.result[2] || map.result[3]))
 		ret = -EPROTO;
 	if (ret) {
 		hint->abandoned = true;
@@ -1409,8 +1886,9 @@ fail:
 EXPORT_SYMBOL_GPL(realm_gpu_group_local_hint);
 
 /* Initialize only advisory data. Original command bytes/start are unchanged. */
-static void local_hint_commands(struct realm_gpu_task *task, struct realm_gpu_group *group,
-		struct realm_gpu_call *call)
+static void local_hint_commands(struct realm_gpu_task *task,
+				struct realm_gpu_group *group,
+				struct realm_gpu_call *call)
 {
 	struct realm_gpu_heap *hint = group->local_hint;
 	u64 *words = page_address(hint->bo->pages[0]);
@@ -1487,8 +1965,10 @@ int realm_gpu_task_heap_service(struct realm_gpu_task *task)
 		goto out;
 	}
 	list_for_each_entry(candidate, &private_heaps, link)
-		if (candidate->context == task->context && candidate->channel == task->channel &&
-		    candidate->base == call.result[1] && !candidate->abandoned) {
+		if (candidate->context == task->context &&
+		    candidate->channel == task->channel &&
+		    candidate->base == call.result[1] &&
+		    !candidate->abandoned) {
 			heap = candidate;
 			break;
 		}
@@ -1517,7 +1997,8 @@ int realm_gpu_task_heap_service(struct realm_gpu_task *task)
 	if (!chunk)
 		goto publish;
 	chunk->bytes = heap->chunk_size;
-	chunk->base = heap_free_va_locked(heap->context, heap->base, chunk->bytes);
+	chunk->base =
+		heap_free_va_locked(heap->context, heap->base, chunk->bytes);
 	if (!chunk->base) {
 		kfree(chunk);
 		goto publish;
@@ -1529,7 +2010,8 @@ int realm_gpu_task_heap_service(struct realm_gpu_task *task)
 	 * allocating flag pins the heap/reservation across this unlocked region.
 	 * New chunk contents, including its header, are zero from allocation.
 	 */
-	bo = realm_gpu_bo_alloc(task->channel, chunk->bytes, REALM_GPU_READ | REALM_GPU_WRITE);
+	bo = realm_gpu_bo_alloc(task->channel, chunk->bytes,
+				REALM_GPU_READ | REALM_GPU_WRITE);
 	mutex_lock(&gpu_lock);
 	heap->allocating = false;
 	if (IS_ERR(bo) || heap->abandoned) {
@@ -1564,12 +2046,15 @@ publish:
 		bool found = false;
 
 		list_for_each_entry(candidate, &private_heaps, link) {
-			if (candidate->context != task->context || candidate->channel != task->channel ||
+			if (candidate->context != task->context ||
+			    candidate->channel != task->channel ||
 			    candidate->abandoned)
 				continue;
 			list_for_each_entry(chunk, &candidate->chunks, link)
-				if (chunk->bo && chunk->bo->handle == task->heap_object &&
-				    chunk->base == task->heap_va && chunk->bo->nr_pages == task->heap_total)
+				if (chunk->bo &&
+				    chunk->bo->handle == task->heap_object &&
+				    chunk->base == task->heap_va &&
+				    chunk->bo->nr_pages == task->heap_total)
 					found = true;
 		}
 		if (!found) {
@@ -1577,20 +2062,26 @@ publish:
 			goto out;
 		}
 	}
-	call = (struct realm_gpu_call) { .operation = REALM_GPU_TASK_HEAP_GROW,
-		.handle = task->handle, .args = { task->channel, task->heap_event,
-			task->heap_object, task->heap_va } };
+	call = (struct realm_gpu_call){
+		.operation = REALM_GPU_TASK_HEAP_GROW,
+		.handle = task->handle,
+		.args = { task->channel, task->heap_event, task->heap_object,
+			  task->heap_va }
+	};
 	ret = gpu_call_locked(&call, NULL);
 	if (ret)
 		goto out;
 	ret = private_status(call.status);
 	if (!ret || ret == -EAGAIN) {
-		if (call.result[0] != !ret || call.result[1] != task->heap_event ||
+		if (call.result[0] != !ret ||
+		    call.result[1] != task->heap_event ||
 		    call.result[3] != task->heap_queue ||
 		    (!ret && call.result[2] != task->heap_total) ||
-		    (ret == -EAGAIN && (!task->heap_object || call.result[2] <= task->heap_pages ||
-		    call.result[2] >= task->heap_total ||
-		    call.result[2] - task->heap_pages > REALM_GPU_BATCH_PAGES))) {
+		    (ret == -EAGAIN && (!task->heap_object ||
+					call.result[2] <= task->heap_pages ||
+					call.result[2] >= task->heap_total ||
+					call.result[2] - task->heap_pages >
+						REALM_GPU_BATCH_PAGES))) {
 			ret = -EPROTO;
 			goto out;
 		}
@@ -1617,7 +2108,8 @@ static void private_vma_close(struct vm_area_struct *vma)
 }
 
 static const struct vm_operations_struct private_vm_ops = {
-	.open = private_vma_open, .close = private_vma_close,
+	.open = private_vma_open,
+	.close = private_vma_close,
 };
 
 int realm_gpu_bo_mmap(struct realm_gpu_bo *bo, struct vm_area_struct *vma,
@@ -1664,7 +2156,8 @@ static int private_file_release(struct inode *inode, struct file *file)
 }
 
 static const struct file_operations private_file_ops = {
-	.owner = THIS_MODULE, .mmap = private_file_mmap,
+	.owner = THIS_MODULE,
+	.mmap = private_file_mmap,
 	.release = private_file_release,
 };
 
@@ -1682,7 +2175,8 @@ static long private_alloc_ioctl(unsigned long arg, bool control)
 	if (control && (alloc.channel || alloc.access))
 		return -EINVAL;
 	bo = control ? realm_gpu_control_alloc(alloc.size) :
-		realm_gpu_bo_alloc(alloc.channel, alloc.size, alloc.access);
+		       realm_gpu_bo_alloc(alloc.channel, alloc.size,
+					  alloc.access);
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 	fd = get_unused_fd_flags(O_CLOEXEC);
@@ -1690,7 +2184,8 @@ static long private_alloc_ioctl(unsigned long arg, bool control)
 		realm_gpu_bo_put(bo);
 		return fd;
 	}
-	file = anon_inode_getfile("realm-gpu-bo", &private_file_ops, bo, O_RDWR);
+	file = anon_inode_getfile("realm-gpu-bo", &private_file_ops, bo,
+				  O_RDWR);
 	if (IS_ERR(file)) {
 		put_unused_fd(fd);
 		realm_gpu_bo_put(bo);
@@ -1723,35 +2218,49 @@ long realm_gpu_ioctl(unsigned int cmd, unsigned long arg)
 		return -EFAULT;
 	if (call.operation > REALM_GPU_MAX_OPERATION)
 		return -EINVAL;
-	if (call.operation == REALM_GPU_BO_APPEND || call.operation == REALM_GPU_CONTROL_APPEND ||
+	if (call.operation == REALM_GPU_MAP_BEGIN ||
+	    call.operation == REALM_GPU_BO_APPEND ||
+	    call.operation == REALM_GPU_CONTROL_APPEND ||
 	    call.operation == REALM_GPU_GROUP_CONFIGURE ||
 	    call.operation == REALM_GPU_TASK_STAGE_BATCH ||
 	    call.operation == REALM_GPU_TASK_STAGE_HINT ||
 	    call.operation == REALM_GPU_FW_WRITE) {
 		u64 bytes = call.args[1];
 
-		if (call.operation == REALM_GPU_BO_APPEND || call.operation == REALM_GPU_CONTROL_APPEND) {
+		if (call.operation == REALM_GPU_MAP_BEGIN) {
+			if (call.args[1] | call.args[2] | call.args[3] |
+			    call.args[4])
+				return -EINVAL;
+			bytes = sizeof(struct realm_gpu_map_request);
+		}
+		if (call.operation == REALM_GPU_BO_APPEND ||
+		    call.operation == REALM_GPU_CONTROL_APPEND) {
 			if (!bytes || bytes > REALM_GPU_BATCH_PAGES)
 				return -EINVAL;
 			bytes *= sizeof(u64);
 		}
 		if (call.operation == REALM_GPU_GROUP_CONFIGURE) {
-			if (!call.args[2] || call.args[2] > REALM_GPU_MAX_GROUP_STREAMS)
+			if (!call.args[2] ||
+			    call.args[2] > REALM_GPU_MAX_GROUP_STREAMS)
 				return -EINVAL;
-			bytes = call.args[2] * sizeof(struct realm_gpu_queue_config);
+			bytes = call.args[2] *
+				sizeof(struct realm_gpu_queue_config);
 		}
-		if (call.operation == REALM_GPU_TASK_STAGE_BATCH || call.operation == REALM_GPU_TASK_STAGE_HINT) {
-			if (!call.args[2] || call.args[2] > REALM_GPU_TASK_BATCH_MAX)
+		if (call.operation == REALM_GPU_TASK_STAGE_BATCH ||
+		    call.operation == REALM_GPU_TASK_STAGE_HINT) {
+			if (!call.args[2] ||
+			    call.args[2] > REALM_GPU_TASK_BATCH_MAX)
 				return -EINVAL;
-			bytes = call.args[2] * sizeof(struct realm_gpu_task_command);
+			bytes = call.args[2] *
+				sizeof(struct realm_gpu_task_command);
 		}
 		if (!bytes || bytes > PAGE_SIZE)
 			return -EINVAL;
 		list = alloc_page(GFP_KERNEL | __GFP_ZERO);
 		if (!list)
 			return -ENOMEM;
-		if (copy_from_user(page_address(list), u64_to_user_ptr(call.args[0]),
-				   bytes)) {
+		if (copy_from_user(page_address(list),
+				   u64_to_user_ptr(call.args[0]), bytes)) {
 			__free_page(list);
 			return -EFAULT;
 		}
@@ -1759,26 +2268,33 @@ long realm_gpu_ioctl(unsigned int cmd, unsigned long arg)
 	mutex_lock(&gpu_lock);
 	if (heap_range_busy(&call))
 		ret = -EBUSY;
-	else if ((call.operation == REALM_GPU_BO_APPEND ||
-	     call.operation == REALM_GPU_CONTROL_APPEND ||
-	     call.operation == REALM_GPU_BO_DESTROY ||
-	     call.operation == REALM_GPU_BO_RELEASE ||
-	     call.operation == REALM_GPU_BO_SEAL ||
-	     call.operation == REALM_GPU_BO_UNCACHED ||
-	     call.operation == REALM_GPU_CONTROL_DESTROY) && managed_handle(call.handle))
+	else if (call.operation == REALM_GPU_MAP_BEGIN &&
+		 managed_context(call.handle))
+		/* Diagnostic transactions cannot bypass the kernel heap/GPUVA manager. */
 		ret = -EBUSY;
-	else if (call.operation == REALM_GPU_CONTEXT_DESTROY && managed_context(call.handle))
+	else if ((call.operation == REALM_GPU_BO_APPEND ||
+		  call.operation == REALM_GPU_CONTROL_APPEND ||
+		  call.operation == REALM_GPU_BO_DESTROY ||
+		  call.operation == REALM_GPU_BO_RELEASE ||
+		  call.operation == REALM_GPU_BO_SEAL ||
+		  call.operation == REALM_GPU_BO_UNCACHED ||
+		  call.operation == REALM_GPU_CONTROL_DESTROY) &&
+		 managed_handle(call.handle))
+		ret = -EBUSY;
+	else if (call.operation == REALM_GPU_CONTEXT_DESTROY &&
+		 managed_context(call.handle))
 		ret = -EBUSY;
 	else if ((call.operation == REALM_GPU_GROUP_DESTROY ||
 		  call.operation == REALM_GPU_GROUP_CONFIGURE ||
 		  call.operation == REALM_GPU_TASK_STAGE_BATCH ||
-	    call.operation == REALM_GPU_TASK_STAGE_HINT ||
-		  call.operation == REALM_GPU_TASK_STAGE) && managed_group(call.handle))
+		  call.operation == REALM_GPU_TASK_STAGE_HINT) &&
+		 managed_group(call.handle))
 		ret = -EBUSY;
 	else if ((call.operation == REALM_GPU_TASK_CANCEL ||
 		  call.operation == REALM_GPU_TASK_READY ||
 		  call.operation == REALM_GPU_TASK_READY_PUBLISH ||
 		  call.operation == REALM_GPU_TASK_READY_LAUNCH ||
+		  call.operation == REALM_GPU_TASK_DISPATCH_LIVE ||
 		  call.operation == REALM_GPU_TASK_COMPLETE ||
 		  call.operation == REALM_GPU_TASK_RECLAIM ||
 		  call.operation == REALM_GPU_TASK_FINISH ||
@@ -1787,7 +2303,8 @@ long realm_gpu_ioctl(unsigned int cmd, unsigned long arg)
 		  call.operation == REALM_GPU_TASK_HEAP_EVENT ||
 		  call.operation == REALM_GPU_TASK_HEAP_GROW ||
 		  call.operation == REALM_GPU_TASK_RETURN ||
-		  call.operation == REALM_GPU_TASK_RETIRE) && managed_task(call.handle))
+		  call.operation == REALM_GPU_TASK_RETIRE) &&
+		 managed_task(call.handle))
 		ret = -EBUSY;
 	else
 		ret = gpu_call_locked(&call, list);
@@ -1801,5 +2318,6 @@ long realm_gpu_ioctl(unsigned int cmd, unsigned long arg)
 		__free_page(list);
 	if (ret)
 		return ret;
-	return copy_to_user((void __user *)arg, &call, sizeof(call)) ? -EFAULT : 0;
+	return copy_to_user((void __user *)arg, &call, sizeof(call)) ? -EFAULT :
+								       0;
 }

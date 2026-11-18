@@ -3,6 +3,7 @@
 #define _LINUX_IRQ_WORK_H
 
 #include <linux/smp_types.h>
+#include <linux/llist.h>
 #include <linux/rcuwait.h>
 
 /*
@@ -53,6 +54,25 @@ static inline bool irq_work_is_hard(struct irq_work *work)
 {
 	return atomic_read(&work->node.a_flags) & IRQ_WORK_HARD_IRQ;
 }
+
+/*
+ * A task-local completion scope. Only owned chain work is collected;
+ * normal IRQ work and unsupported contexts retain the existing queue.
+ */
+#define IRQ_WORK_LOCAL_BATCH_BUDGET 64U
+struct task_struct;
+struct irq_work_local_batch {
+	struct llist_head works;
+	struct task_struct *owner;
+	unsigned int cpu;
+	bool enabled, sampled;
+	u64 queued, drained, spilled, coalesced;
+	u64 native_calls, native_samples, native_ns;
+};
+bool irq_work_local_begin(struct irq_work_local_batch *batch, bool enabled,
+			  bool sampled);
+void irq_work_local_end(struct irq_work_local_batch *batch);
+bool irq_work_queue_local_batch(struct irq_work *work);
 
 bool irq_work_queue(struct irq_work *work);
 bool irq_work_queue_on(struct irq_work *work, int cpu);

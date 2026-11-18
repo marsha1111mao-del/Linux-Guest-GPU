@@ -11,19 +11,19 @@
  * Shared descriptors are untrusted: consumers still snapshot and validate
  * them against their private geometry and locally owned ring progress.
  */
-#define PROXY_COMM_VMSHM_MAGIC		0x56534350U /* "VSCP" */
-#define PROXY_COMM_VMSHM_INIT_MAGIC	0x494e4954U /* "INIT" */
-#define PROXY_COMM_VMSHM_VERSION	1
-#define PROXY_COMM_VMSHM_MAX_QUEUES	2
-#define PROXY_COMM_VMSHM_MAX_OBJECTS	64
-#define PROXY_COMM_VMSHM_QUEUE_SIZE	256
-#define PROXY_COMM_VMSHM_MSG_SIZE	512
-#define PROXY_COMM_VMSHM_ALIGN		64
-#define PROXY_COMM_VMSHM_INIT_WAIT_US	1000
-#define PROXY_COMM_VMSHM_INIT_RETRIES	1000
-#define PROXY_COMM_VMSHM_QUEUE_MAGIC	0x51564350U /* "PCVQ" */
+#define PROXY_COMM_VMSHM_MAGIC 0x56534350U /* "VSCP" */
+#define PROXY_COMM_VMSHM_INIT_MAGIC 0x494e4954U /* "INIT" */
+#define PROXY_COMM_VMSHM_VERSION 1
+#define PROXY_COMM_VMSHM_MAX_QUEUES 2
+#define PROXY_COMM_VMSHM_MAX_OBJECTS 64
+#define PROXY_COMM_VMSHM_QUEUE_SIZE 256
+#define PROXY_COMM_VMSHM_MSG_SIZE 512
+#define PROXY_COMM_VMSHM_ALIGN 64
+#define PROXY_COMM_VMSHM_INIT_WAIT_US 1000
+#define PROXY_COMM_VMSHM_INIT_RETRIES 1000
+#define PROXY_COMM_VMSHM_QUEUE_MAGIC 0x51564350U /* "PCVQ" */
 /* Receiver-owned sleep hint, never an authorization or completion proof. */
-#define PROXY_COMM_VMSHM_USED_NO_NOTIFY	1U
+#define PROXY_COMM_VMSHM_USED_NO_NOTIFY 1U
 
 enum proxy_comm_vmshm_status {
 	PROXY_COMM_VMSHM_STATUS_RESET = 0,
