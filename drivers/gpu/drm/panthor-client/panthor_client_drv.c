@@ -153,11 +153,15 @@ enum panthor_client_private_phase {
 
 /* The disabled mode is an actual matched-control/native fallback user. */
 static bool local_fence_work = true;
+static bool private_stats;
+module_param(private_stats, bool, 0444);
+MODULE_PARM_DESC(private_stats, "Collect private submission timing diagnostics");
 module_param(local_fence_work, bool, 0444);
 MODULE_PARM_DESC(local_fence_work,
 		 "Bounded local chain completion work after trusted GPU FINISH");
 
 struct panthor_client_file {
+	struct notifier_block completion_notifier;
 	struct realm_gpu_bo_cache *private_bo_cache;
 	u64 session_id;
 	struct mutex lock;
@@ -245,7 +249,7 @@ static void panthor_client_group_put(struct panthor_client_group *group)
 			pr_warn("panthor-client: delayed GROUP_DESTROY failed session=%llu client_group=%u ret=%d\n",
 				group->session_id, group->client_handle, ret);
 		else
-			pr_info("panthor-client: GROUP_DESTROY session=%llu client_group=%u proxy_group=%u\n",
+			pr_debug("panthor-client: GROUP_DESTROY session=%llu client_group=%u proxy_group=%u\n",
 				group->session_id, group->client_handle,
 				proxy_group_handle);
 	}
@@ -280,7 +284,7 @@ static void panthor_client_bo_put(struct panthor_client_bo *bo)
 			pr_warn("panthor-client: delayed BO_DESTROY failed session=%llu client_bo=%u ret=%d\n",
 				bo->session_id, bo->client_handle, ret);
 		else
-			pr_info("panthor-client: BO_DESTROY session=%llu client_bo=%u proxy_bo=%u\n",
+			pr_debug("panthor-client: BO_DESTROY session=%llu client_bo=%u proxy_bo=%u\n",
 				bo->session_id, bo->client_handle,
 				proxy_bo_handle);
 	}
@@ -475,7 +479,7 @@ static int panthor_client_rpc_open_session(u64 *session_id, u64 *feature_bits)
 
 	*session_id = rsp.session_id;
 	*feature_bits = rsp.feature_bits;
-	pr_info("panthor-client: OPEN_SESSION session=%llu features=0x%llx\n",
+	pr_debug("panthor-client: OPEN_SESSION session=%llu features=0x%llx\n",
 		*session_id, *feature_bits);
 	return 0;
 }
@@ -598,7 +602,7 @@ static int panthor_client_dev_query(struct panthor_client_file *pcfile,
 	if (!args->pointer) {
 		args->size = rsp.size;
 		if (pcfile)
-			pr_info("panthor-client: DEV_QUERY session=%llu type=%u size=%u data=0\n",
+			pr_debug("panthor-client: DEV_QUERY session=%llu type=%u size=%u data=0\n",
 				pcfile->session_id, args->type, rsp.size);
 		return 0;
 	}
@@ -612,7 +616,7 @@ static int panthor_client_dev_query(struct panthor_client_file *pcfile,
 		return -EFAULT;
 
 	if (pcfile)
-		pr_info("panthor-client: DEV_QUERY session=%llu type=%u size=%u data=%u\n",
+		pr_debug("panthor-client: DEV_QUERY session=%llu type=%u size=%u data=%u\n",
 			pcfile->session_id, args->type, rsp.size, rsp.data_len);
 	return 0;
 }
@@ -796,8 +800,9 @@ static int panthor_client_vm_create(struct panthor_client_file *pcfile,
 
 	args->id = rsp.client_vm_id;
 	args->user_va_range = rsp.user_va_range;
+	realm_gpu_context_set_vm_id(context, rsp.client_vm_id, pcfile->session_id);
 
-	pr_info("panthor-client: VM_CREATE session=%llu client_vm=%u proxy_vm=%u user_va_range=0x%llx\n",
+	pr_debug("panthor-client: VM_CREATE session=%llu client_vm=%u proxy_vm=%u user_va_range=0x%llx\n",
 		pcfile->session_id, rsp.client_vm_id, rsp.proxy_vm_id,
 		rsp.user_va_range);
 	return 0;
@@ -864,7 +869,7 @@ static int panthor_client_vm_destroy(struct panthor_client_file *pcfile,
 	panthor_client_private_heaps_release_vm(pcfile, args->id);
 	panthor_client_vm_put(vm);
 
-	pr_info("panthor-client: VM_DESTROY session=%llu client_vm=%u proxy_vm=%u\n",
+	pr_debug("panthor-client: VM_DESTROY session=%llu client_vm=%u proxy_vm=%u\n",
 		pcfile->session_id, args->id, rsp.proxy_vm_id);
 out:
 	mutex_unlock(&pcfile->private_gpu_lock);
@@ -894,7 +899,7 @@ static int panthor_client_vm_get_state(struct panthor_client_file *pcfile,
 		return -EPROTO;
 
 	args->state = rsp.state;
-	pr_info("panthor-client: VM_GET_STATE session=%llu client_vm=%u proxy_vm=%u state=%u\n",
+	pr_debug("panthor-client: VM_GET_STATE session=%llu client_vm=%u proxy_vm=%u state=%u\n",
 		pcfile->session_id, args->vm_id, rsp.proxy_vm_id, rsp.state);
 	return 0;
 }
@@ -1005,7 +1010,7 @@ static int panthor_client_group_create(struct panthor_client_file *pcfile,
 	ret = realm_gpu_group_local_hint(group->private_group, context,
 					 client_comm_vmshm_rmm_channel());
 	mutex_unlock(&pcfile->lock);
-	pr_info("panthor-client: TRUSTED_HINT_SETUP ret=%d\n", ret);
+	pr_debug("panthor-client: TRUSTED_HINT_SETUP ret=%d\n", ret);
 	ret = 0; /* Optional path; original behavior is the fallback. */
 
 	req.session_id = pcfile->session_id;
@@ -1027,8 +1032,7 @@ static int panthor_client_group_create(struct panthor_client_file *pcfile,
 		ret = rsp.ret;
 		goto err_group;
 	}
-	if (!rsp.client_group_handle || !rsp.proxy_vm_id ||
-	    rsp.proxy_group_handle != 0) {
+	if (!rsp.client_group_handle || !rsp.proxy_vm_id) {
 		ret = -EPROTO;
 		goto err_remote;
 	}
@@ -1036,6 +1040,9 @@ static int panthor_client_group_create(struct panthor_client_file *pcfile,
 	group->session_id = pcfile->session_id;
 	group->client_handle = rsp.client_group_handle;
 	group->proxy_handle = rsp.proxy_group_handle;
+	if (group->private_group)
+		realm_gpu_group_set_proxy_handle(group->private_group,
+						 rsp.client_group_handle);
 	refcount_set(&group->refcnt, 1);
 
 	mutex_lock(&pcfile->lock);
@@ -1046,7 +1053,7 @@ static int panthor_client_group_create(struct panthor_client_file *pcfile,
 		goto err_remote;
 
 	args->group_handle = rsp.client_group_handle;
-	pr_info("panthor-client: GROUP_CREATE session=%llu client_group=%u proxy_group=%u client_vm=%u proxy_vm=%u queues=%u\n",
+	pr_debug("panthor-client: GROUP_CREATE session=%llu client_group=%u proxy_group=%u client_vm=%u proxy_vm=%u queues=%u\n",
 		pcfile->session_id, rsp.client_group_handle,
 		rsp.proxy_group_handle, args->vm_id, rsp.proxy_vm_id,
 		args->queues.count);
@@ -1444,31 +1451,11 @@ static int panthor_client_private_bind_error(struct panthor_client_file *pcfile,
 static int panthor_client_private_vm_sync(struct panthor_client_file *pcfile,
 					  struct panthor_client_vm *vm, u32 id)
 {
-	struct panthor_vmshm_vm_sync_req req = {
-		.session_id = pcfile->session_id,
-		.client_vm_id = id,
-		.sequence = vm->sync_sequence,
-		.mapping_version = vm->mapping_version,
-		.op = vm->pending
-	};
-	struct panthor_vmshm_vm_sync_rsp rsp = { 0 };
-	int ret;
-
 	if (vm->closing)
 		return -ENOENT;
 	if (!vm->dirty)
 		return 0;
-	ret = panthor_client_rpc_call(PANTHOR_VMSHM_MSG_VM_SYNC_REQ, &req,
-				      sizeof(req),
-				      PANTHOR_VMSHM_MSG_VM_SYNC_RSP, &rsp,
-				      sizeof(rsp), sizeof(rsp), NULL);
-	if (!ret)
-		ret = rsp.ret;
-	if (!ret && (!rsp.proxy_vm_id || rsp.sequence != req.sequence ||
-		     rsp.mapping_version != req.mapping_version))
-		ret = -EPROTO;
-	if (ret)
-		return ret;
+	/* VM_BIND_GPA already committed the native mapping in one RPC. */
 	vm->dirty = false;
 	panthor_client_bo_put(vm->pending_bo);
 	vm->pending_bo = NULL;
@@ -2297,6 +2284,8 @@ static void
 panthor_client_private_wait_profile(struct panthor_client_file *pcfile,
 				    u32 kind, u64 elapsed)
 {
+	if (!private_stats)
+		return;
 	pcfile->private_complete_wait_calls[kind]++;
 	pcfile->private_complete_wait_ns[kind] += elapsed;
 	if (elapsed > pcfile->private_complete_wait_max_ns[kind])
@@ -2312,7 +2301,7 @@ static void panthor_client_private_gpu_work(struct work_struct *work)
 	struct panthor_client_private_run *run;
 	struct realm_gpu_call result;
 	unsigned long delay = max_t(unsigned long, 1, msecs_to_jiffies(1));
-	u64 profile_entry = ktime_get_ns();
+	u64 profile_entry = private_stats ? ktime_get_ns() : 0;
 	u64 profile_start = 0;
 	u32 profile_phase = 0;
 	bool short_complete_pause = false;
@@ -2330,7 +2319,7 @@ static void panthor_client_private_gpu_work(struct work_struct *work)
 	run = pcfile->private_run;
 	if (!run)
 		goto reschedule;
-	if (run->phase == PANTHOR_PRIVATE_COMPLETE &&
+	if (private_stats && run->phase == PANTHOR_PRIVATE_COMPLETE &&
 	    run->profile_work_queued_at) {
 		panthor_client_private_wait_profile(
 			pcfile,
@@ -2342,7 +2331,7 @@ static void panthor_client_private_gpu_work(struct work_struct *work)
 			pcfile, PANTHOR_PRIVATE_WAIT_ENTRY_LOCK,
 			ktime_get_ns() - profile_entry);
 	}
-	if (run->profile_queued_at)
+	if (private_stats && run->profile_queued_at)
 		pcfile->private_phase_gap_ns[run->phase] +=
 			ktime_get_ns() - run->profile_queued_at;
 	if (time_after_eq(jiffies, run->deadline)) {
@@ -2353,10 +2342,13 @@ static void panthor_client_private_gpu_work(struct work_struct *work)
 		struct realm_gpu_task_command commands[REALM_GPU_TASK_BATCH_MAX];
 		struct panthor_client_vm *vm = run->jobs[0]->group->private_vm;
 
+		pr_debug("panthor-client: private stage=vm_sync vm=%u\n",
+			run->jobs[0]->group->private_vm_id);
 		ret = panthor_client_private_vm_sync(
 			pcfile, vm, run->jobs[0]->group->private_vm_id);
 		if (ret)
 			goto finish;
+		pr_debug("panthor-client: private stage=task_stage\n");
 
 		for (u32 i = 0; i < run->count; i++)
 			commands[i] = run->jobs[i]->command;
@@ -2376,11 +2368,13 @@ static void panthor_client_private_gpu_work(struct work_struct *work)
 		}
 		ret = realm_gpu_task_mapping_version(vm->context, run->task,
 						     &run->mapping_version);
+		pr_debug("panthor-client: private stage=mapping_version ret=%d version=%llu\n",
+			ret, run->mapping_version);
 		if (ret)
 			goto finish;
 	}
 	profile_phase = run->phase;
-	profile_start = ktime_get_ns();
+	profile_start = private_stats ? ktime_get_ns() : 0;
 	switch (run->phase) {
 	case PANTHOR_PRIVATE_PREPARE:
 		run->exposed =
@@ -2482,7 +2476,7 @@ prepared:
 		ret = -EINVAL;
 		break;
 	}
-	if (profile_phase == PANTHOR_PRIVATE_READY &&
+	if (private_stats && profile_phase == PANTHOR_PRIVATE_READY &&
 	    (!ret || ret == -EAGAIN)) {
 		u64 previous = run->profile_cache_pages;
 
@@ -2581,7 +2575,7 @@ reschedule:
 			pcfile->private_retired_slices++;
 		if (profile_phase == PANTHOR_PRIVATE_COMPLETE && !ret &&
 		    !(pcfile->private_retired_slices & 1023))
-			pr_info("panthor-client: PRIVATE_WINDOW tasks=%llu stride=1024 active_pause=1 ready_calls=%llu ready_pages=%llu ready_ns=%llu ready_empty=%llu ready_empty_ns=%llu complete_calls=%llu complete_ns=%llu complete_gap_ns=%llu sleep_ns=%llu relock_ns=%llu queue0_ns=%llu queue1_ns=%llu entry_lock_ns=%llu\n",
+			pr_debug("panthor-client: PRIVATE_WINDOW tasks=%llu stride=1024 active_pause=1 ready_calls=%llu ready_pages=%llu ready_ns=%llu ready_empty=%llu ready_empty_ns=%llu complete_calls=%llu complete_ns=%llu complete_gap_ns=%llu sleep_ns=%llu relock_ns=%llu queue0_ns=%llu queue1_ns=%llu entry_lock_ns=%llu\n",
 				pcfile->private_retired_slices,
 				pcfile->private_phase_calls
 					[PANTHOR_PRIVATE_READY],
@@ -2609,7 +2603,7 @@ reschedule:
 				pcfile->private_complete_wait_ns
 					[PANTHOR_PRIVATE_WAIT_ENTRY_LOCK]);
 	}
-	if (pcfile->private_run)
+	if (private_stats && pcfile->private_run)
 		pcfile->private_run->profile_queued_at = ktime_get_ns();
 	if (short_complete_pause) {
 		/* No lock is held during this bounded elapsed-time pause. Active
@@ -2711,7 +2705,7 @@ reschedule:
 	}
 	if (!READ_ONCE(pcfile->private_closing) &&
 	    (pcfile->private_run || !list_empty(&pcfile->private_jobs))) {
-		if (pcfile->private_run) {
+		if (private_stats && pcfile->private_run) {
 			pcfile->private_run->profile_work_delayed = delay != 0;
 			pcfile->private_run->profile_work_queued_at =
 				ktime_get_ns();
@@ -2757,16 +2751,16 @@ static void panthor_client_private_gpu_stop(struct panthor_client_file *pcfile)
 	mutex_unlock(&pcfile->private_gpu_lock);
 	destroy_workqueue(pcfile->private_gpu_wq);
 	pcfile->private_gpu_wq = NULL;
-	pr_info("panthor-client: TRUSTED_HINT_STATS tasks=%llu skips=%llu\n",
+	pr_debug("panthor-client: TRUSTED_HINT_STATS tasks=%llu skips=%llu\n",
 		pcfile->private_local_hint_tasks,
 		pcfile->private_local_hint_skips);
-	pr_info("panthor-client: HINT_WAIT_STATS watches=%llu early=%llu reads=%llu\n",
+	pr_debug("panthor-client: HINT_WAIT_STATS watches=%llu early=%llu reads=%llu\n",
 		pcfile->private_hint_pause_watches,
 		pcfile->private_hint_pause_early,
 		pcfile->private_hint_pause_reads);
 	for (u32 i = 0; i < ARRAY_SIZE(pcfile->private_phase_calls); i++)
 		if (pcfile->private_phase_calls[i])
-			pr_info("panthor-client: PRIVATE_PHASE phase=%u calls=%llu again=%llu op_ns=%llu gap_ns=%llu pages=%llu empty_calls=%llu empty_ns=%llu\n",
+			pr_notice("panthor-client: PRIVATE_PHASE phase=%u calls=%llu again=%llu op_ns=%llu gap_ns=%llu pages=%llu empty_calls=%llu empty_ns=%llu\n",
 				i, pcfile->private_phase_calls[i],
 				pcfile->private_phase_again[i],
 				pcfile->private_phase_ns[i],
@@ -2777,32 +2771,32 @@ static void panthor_client_private_gpu_stop(struct panthor_client_file *pcfile)
 	for (u32 i = 0; i < ARRAY_SIZE(pcfile->private_complete_wait_calls);
 	     i++)
 		if (pcfile->private_complete_wait_calls[i])
-			pr_info("panthor-client: PRIVATE_COMPLETION kind=%u active_pause=1 calls=%llu ns=%llu max_ns=%llu late_10ms=%llu\n",
+			pr_notice("panthor-client: PRIVATE_COMPLETION kind=%u active_pause=1 calls=%llu ns=%llu max_ns=%llu late_10ms=%llu\n",
 				i, pcfile->private_complete_wait_calls[i],
 				pcfile->private_complete_wait_ns[i],
 				pcfile->private_complete_wait_max_ns[i],
 				pcfile->private_complete_wait_late[i]);
 	if (pcfile->private_cache_regressions)
-		pr_info("panthor-client: PRIVATE_CACHE_REGRESSIONS count=%llu\n",
+		pr_debug("panthor-client: PRIVATE_CACHE_REGRESSIONS count=%llu\n",
 			pcfile->private_cache_regressions);
-	pr_info("panthor-client: PRIVATE_POLL_PREDICT initial_calls=%llu initial_ns=%llu trainings=%llu max_requested_ns=%llu\n",
+	pr_debug("panthor-client: PRIVATE_POLL_PREDICT initial_calls=%llu initial_ns=%llu trainings=%llu max_requested_ns=%llu\n",
 		pcfile->private_first_poll_pauses,
 		pcfile->private_first_poll_pause_ns,
 		pcfile->private_poll_trainings,
 		PANTHOR_CLIENT_PRIVATE_POLL_DELAY_MAX_NS);
-	pr_info("panthor-client: PRIVATE_SLOW_HINT enabled=1 watches=%llu early=%llu ns=%llu\n",
+	pr_debug("panthor-client: PRIVATE_SLOW_HINT enabled=1 watches=%llu early=%llu ns=%llu\n",
 		pcfile->private_slow_hint_watches,
 		pcfile->private_slow_hint_early, pcfile->private_slow_hint_ns);
-	pr_info("panthor-client: LOCAL_IRQ_WORK enabled=%u signals=%llu scopes=%llu queued=%llu drained=%llu spilled=%llu coalesced=%llu native_calls=%llu native_samples=%llu native_ns=%llu\n",
+	pr_debug("panthor-client: LOCAL_IRQ_WORK enabled=%u signals=%llu scopes=%llu queued=%llu drained=%llu spilled=%llu coalesced=%llu native_calls=%llu native_samples=%llu native_ns=%llu\n",
 		local_fence_work, pcfile->local_irq_signals,
 		pcfile->local_irq_scopes, pcfile->local_irq_queued,
 		pcfile->local_irq_drained, pcfile->local_irq_spilled,
 		pcfile->local_irq_coalesced, pcfile->local_irq_native_calls,
 		pcfile->local_irq_native_samples, pcfile->local_irq_native_ns);
-	pr_info("panthor-client: PRIVATE_OBSERVER enabled=%u waits=%llu errors=%llu ns=%llu\n",
+	pr_debug("panthor-client: PRIVATE_OBSERVER enabled=%u waits=%llu errors=%llu ns=%llu\n",
 		pcfile->private_observer, pcfile->private_observer_waits,
 		pcfile->private_observer_errors, pcfile->private_observer_ns);
-	pr_info("panthor-client: PRIVATE_LIVE_DISPATCH enabled=1 accepted=%llu misses=%llu\n",
+	pr_debug("panthor-client: PRIVATE_LIVE_DISPATCH enabled=1 accepted=%llu misses=%llu\n",
 		pcfile->private_live_dispatches, pcfile->private_live_misses);
 }
 
@@ -3343,7 +3337,7 @@ static int panthor_client_mmap_flush_id(struct vm_area_struct *vma)
 	if (ret)
 		return ret;
 
-	pr_info("panthor-client: MMAP_FLUSH_ID offset=0x%llx size=0x%lx value=0x%08x\n",
+	pr_debug("panthor-client: MMAP_FLUSH_ID offset=0x%llx size=0x%lx value=0x%08x\n",
 		(unsigned long long)DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET,
 		map_size, *(u32 *)page_address(panthor_client->flush_id_page));
 	return 0;
@@ -3465,33 +3459,11 @@ static const struct file_operations panthor_client_fops = {
 	.fop_flags = FOP_UNSIGNED_OFFSET,
 };
 
+static int panthor_client_rx_wake(struct notifier_block *notifier,
+				 unsigned long event, void *data);
+
 static int panthor_client_open(struct drm_device *ddev, struct drm_file *file)
 {
-	struct realm_gpu_call gpu = { .operation = REALM_GPU_VERSION };
-	const u64 required =
-		REALM_GPU_CAP_REGISTRATION | REALM_GPU_CAP_PAGE_TABLES |
-		REALM_GPU_CAP_MAP_TRANSACTION |
-		REALM_GPU_CAP_TASK_MAPPING_VERSION |
-		REALM_GPU_CAP_CONTROL_HANDOFF | REALM_GPU_CAP_PT_INSTALL |
-		REALM_GPU_CAP_GROUP_MEMORY | REALM_GPU_CAP_GROUP_VALIDATION |
-		REALM_GPU_CAP_GROUP_RINGS | REALM_GPU_CAP_MAPPING_CHECK |
-		REALM_GPU_CAP_UNMAP_BO | REALM_GPU_CAP_TASK_PROGRESS |
-		REALM_GPU_CAP_TASK_PUBLISH | REALM_GPU_CAP_TASK_BATCH |
-		REALM_GPU_CAP_TASK_HEAP | REALM_GPU_CAP_BO_RESIDENT |
-		REALM_GPU_CAP_BO_UNCACHED | REALM_GPU_CAP_TASK_PREPARE |
-		REALM_GPU_CAP_TASK_READY | REALM_GPU_CAP_TASK_START |
-		REALM_GPU_CAP_TASK_QUIESCE | REALM_GPU_CAP_TASK_COMPLETE |
-		REALM_GPU_CAP_TASK_RETURN | REALM_GPU_CAP_TASK_RETIRE |
-		REALM_GPU_CAP_TASK_RECLAIM | REALM_GPU_CAP_TASK_READY_LAUNCH |
-		REALM_GPU_CAP_TASK_FINISH | REALM_GPU_CAP_TASK_DISPATCH |
-		REALM_GPU_CAP_TASK_DISPATCH_LIVE | REALM_GPU_CAP_BO_IDLE |
-		REALM_GPU_CAP_IRQ_SECURITY;
-	const u64 proxy_required = PANTHOR_VMSHM_FEATURE_RMM_MEMORY |
-				   PANTHOR_VMSHM_FEATURE_RMM_DIRECT_MAP |
-				   PANTHOR_VMSHM_FEATURE_RMM_TASK_CONTROL |
-				   PANTHOR_VMSHM_FEATURE_RMM_TASK_READY_LAUNCH |
-				   PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH |
-				   PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH_LIVE;
 	struct panthor_client_file *pcfile;
 	u64 features;
 	int ret;
@@ -3521,17 +3493,12 @@ static int panthor_client_open(struct drm_device *ddev, struct drm_file *file)
 	ret = panthor_client_rpc_open_session(&pcfile->session_id, &features);
 	if (ret)
 		goto err_file;
-	ret = realm_gpu_private_call(&gpu);
-	if (!ret && (gpu.status || gpu.result[0] != REALM_GPU_ABI ||
-		     (gpu.result[1] & required) != required ||
-		     (features & proxy_required) != proxy_required))
+	if (!(features & PANTHOR_VMSHM_FEATURE_NORMAL_VM)) {
 		ret = -EOPNOTSUPP;
-	if (ret)
 		goto err_session;
+	}
 
-	pcfile->private_observer =
-		(features & PANTHOR_VMSHM_FEATURE_RMM_TASK_OBSERVER) &&
-		(gpu.result[1] & REALM_GPU_CAP_TASK_OBSERVER);
+	pcfile->private_observer = false;
 	pcfile->private_wq =
 		alloc_ordered_workqueue("panthor-client-private", 0);
 	if (!pcfile->private_wq) {
@@ -3547,6 +3514,8 @@ static int panthor_client_open(struct drm_device *ddev, struct drm_file *file)
 	pcfile->private_bo_cache = realm_gpu_bo_cache_create(
 		client_comm_vmshm_rmm_channel(),
 		REALM_GPU_READ | REALM_GPU_WRITE | REALM_GPU_EXEC);
+	pcfile->completion_notifier.notifier_call = panthor_client_rx_wake;
+	client_comm_vmshm_register_rx(&pcfile->completion_notifier);
 	file->driver_priv = pcfile;
 	return 0;
 
@@ -3575,6 +3544,7 @@ static void panthor_client_postclose(struct drm_device *ddev,
 	if (!pcfile)
 		return;
 	WRITE_ONCE(pcfile->private_closing, true);
+	client_comm_vmshm_unregister_rx(&pcfile->completion_notifier);
 	/* Cancel GPU fences first, so a bind waiting on one can drain. */
 	panthor_client_private_gpu_stop(pcfile);
 	destroy_workqueue(pcfile->private_wq);
@@ -3592,7 +3562,7 @@ static void panthor_client_postclose(struct drm_device *ddev,
 			"panthor-client: CLOSE_SESSION failed session=%llu ret=%d\n",
 			pcfile->session_id, ret);
 	else
-		pr_info("panthor-client: CLOSE_SESSION session=%llu\n",
+		pr_debug("panthor-client: CLOSE_SESSION session=%llu\n",
 			pcfile->session_id);
 	realm_gpu_reap_private();
 	kfree(pcfile);
@@ -3613,6 +3583,18 @@ static const struct drm_driver panthor_client_driver = {
 	.major = DRIVER_MAJOR,
 	.minor = DRIVER_MINOR,
 };
+
+static int panthor_client_rx_wake(struct notifier_block *notifier,
+				 unsigned long event, void *data)
+{
+	struct panthor_client_file *pcfile =
+		container_of(notifier, struct panthor_client_file, completion_notifier);
+
+	if (pcfile && !READ_ONCE(pcfile->private_closing))
+		mod_delayed_work(pcfile->private_gpu_wq,
+				 &pcfile->private_gpu_work, 0);
+	return NOTIFY_OK;
+}
 
 #ifdef CONFIG_DRM_PANTHOR_CLIENT_DEV_QUERY_SELFTEST
 static int panthor_client_selftest_query_size(u32 type, u32 *size)
@@ -3680,7 +3662,7 @@ static int panthor_client_dev_query_selftest_run(void)
 	if (ret)
 		return ret;
 
-	pr_info("panthor-client: DEV_QUERY GPU_INFO size=%u gpu_id=0x%08x gpu_rev=0x%08x csf_id=0x%08x shader_present=0x%llx l2_present=0x%llx tiler_present=0x%llx as_present=0x%x\n",
+	pr_debug("panthor-client: DEV_QUERY GPU_INFO size=%u gpu_id=0x%08x gpu_rev=0x%08x csf_id=0x%08x shader_present=0x%llx l2_present=0x%llx tiler_present=0x%llx as_present=0x%x\n",
 		gpu_info_size, gpu_info.gpu_id, gpu_info.gpu_rev,
 		gpu_info.csf_id, gpu_info.shader_present, gpu_info.l2_present,
 		gpu_info.tiler_present, gpu_info.as_present);
@@ -3697,13 +3679,13 @@ static int panthor_client_dev_query_selftest_run(void)
 	if (ret)
 		return ret;
 
-	pr_info("panthor-client: DEV_QUERY CSIF_INFO size=%u csg_slots=%u cs_slots=%u cs_regs=%u scoreboard_slots=%u unpreserved_cs_regs=%u\n",
+	pr_debug("panthor-client: DEV_QUERY CSIF_INFO size=%u csg_slots=%u cs_slots=%u cs_regs=%u scoreboard_slots=%u unpreserved_cs_regs=%u\n",
 		csif_info_size, csif_info.csg_slot_count,
 		csif_info.cs_slot_count, csif_info.cs_reg_count,
 		csif_info.scoreboard_slot_count,
 		csif_info.unpreserved_cs_reg_count);
 
-	pr_info("panthor-client: DEV_QUERY selftest passed\n");
+	pr_debug("panthor-client: DEV_QUERY selftest passed\n");
 	return 0;
 }
 #else
@@ -3751,10 +3733,10 @@ static int panthor_client_dev_query_perf_rtt(void)
 		total_ns += elapsed_ns;
 	}
 
-	pr_info("panthor-client: DEV_QUERY perf gpu_info_rtt iters=%u size=%u min_ns=%llu avg_ns=%llu max_ns=%llu total_ns=%llu\n",
+	pr_debug("panthor-client: DEV_QUERY perf gpu_info_rtt iters=%u size=%u min_ns=%llu avg_ns=%llu max_ns=%llu total_ns=%llu\n",
 		iters, gpu_info_size, min_ns, div64_u64(total_ns, iters),
 		max_ns, total_ns);
-	pr_info("panthor-client: DEV_QUERY perf selftest passed\n");
+	pr_debug("panthor-client: DEV_QUERY perf selftest passed\n");
 	return 0;
 }
 #else
@@ -3811,7 +3793,7 @@ static int __init panthor_client_init(void)
 		pr_warn("panthor-client: DEV_QUERY perf selftest failed (%d)\n",
 			ret);
 
-	pr_info("panthor-client: registered DRM frontend\n");
+	pr_debug("panthor-client: registered DRM frontend\n");
 	return 0;
 
 err_free_flush_id_page:

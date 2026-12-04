@@ -86,6 +86,9 @@ void panthor_vm_free_va(struct panthor_vm *vm, struct drm_mm_node *va_node);
 int panthor_vm_bind_exec_sync_op(struct drm_file *file,
 				 struct panthor_vm *vm,
 				 struct drm_panthor_vm_bind_op *op, u64 mapping_version);
+int panthor_vm_map_client_paddr(struct panthor_vm *vm, u64 iova,
+				const u64 *hpas, u32 pages, u32 prot);
+int panthor_vm_unmap_client_range(struct panthor_vm *vm, u64 iova, u64 size);
 
 struct drm_sched_job *
 panthor_vm_bind_job_create(struct drm_file *file,

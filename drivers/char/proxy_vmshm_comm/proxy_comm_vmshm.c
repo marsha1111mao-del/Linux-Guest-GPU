@@ -20,6 +20,7 @@
 #include <linux/platform_device.h>
 #include <linux/refcount.h>
 #include <linux/realm_xshm.h>
+#include <linux/opencca_hvc.h>
 #include <asm/rsi.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
@@ -82,6 +83,31 @@ struct proxy_comm_vmshm_dev {
 	bool registered;
 	bool cdev_added;
 };
+
+/* The last page of the shared window is reserved for native completion
+ * cookies written by the Proxy's dma_fence callbacks. */
+void *proxy_comm_vmshm_completion_page(struct proxy_comm_vmshm_channel *channel)
+{
+	struct proxy_comm_vmshm_dev *d;
+
+	if (!channel || !channel->dev)
+		return NULL;
+	d = channel->dev;
+	if (!d->base || d->size < 2 * PAGE_SIZE)
+		return NULL;
+	return (void *)((u8 *)d->base + d->size - PAGE_SIZE);
+}
+EXPORT_SYMBOL_GPL(proxy_comm_vmshm_completion_page);
+
+const u64 *proxy_comm_vmshm_gpa_list(struct proxy_comm_vmshm_channel *channel)
+{
+	struct proxy_comm_vmshm_dev *d = channel ? channel->dev : NULL;
+
+	if (!d || !d->base || d->size <= VMSHM_GPA_LIST_BYTES + PAGE_SIZE)
+		return NULL;
+	return d->base + d->size - PAGE_SIZE - VMSHM_GPA_LIST_BYTES;
+}
+EXPORT_SYMBOL_GPL(proxy_comm_vmshm_gpa_list);
 
 struct proxy_comm_vmshm_handler_slot {
 	u32 type;
@@ -380,7 +406,9 @@ static int proxy_comm_vmshm_build_layout(struct proxy_comm_vmshm_dev *d)
 	h->object_capacity = PROXY_COMM_VMSHM_MAX_OBJECTS;
 	h->object_count = 0;
 	h->heap_base_off = heap_base;
-	h->heap_size = d->size - heap_base;
+	if (d->size <= heap_base + VMSHM_GPA_LIST_BYTES + PAGE_SIZE)
+		return -ENOSPC;
+	h->heap_size = d->size - heap_base - VMSHM_GPA_LIST_BYTES - PAGE_SIZE;
 	h->next_free_off = heap_base;
 
 	ret = proxy_comm_vmshm_setup_queue(d, 0,
@@ -1145,6 +1173,22 @@ u64 proxy_comm_vmshm_channel_rmm_channel(
 }
 EXPORT_SYMBOL_GPL(proxy_comm_vmshm_channel_rmm_channel);
 
+/* Kick the peer's notify vIRQ (used by the native completion path). */
+void proxy_comm_vmshm_notify(struct proxy_comm_vmshm_channel *channel,
+			      u32 type, u64 seq)
+{
+	struct proxy_comm_vmshm_dev *d =
+		proxy_comm_vmshm_dev_from_channel(channel);
+
+	if (!d)
+		return;
+	mutex_lock(&d->lock);
+	if (d->realm && !d->quiescing)
+		d->realm->notify(d->realm->channel, type, seq);
+	mutex_unlock(&d->lock);
+}
+EXPORT_SYMBOL_GPL(proxy_comm_vmshm_notify);
+
 int proxy_comm_vmshm_send_to_channel(struct proxy_comm_vmshm_channel *channel,
 				     const struct vmshm_comm_tx *tx)
 {
@@ -1741,9 +1785,8 @@ static int proxy_comm_vmshm_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 
-	/* Realm mappings must come from the kernel's authenticated RMM grant,
-	 * never from Host-supplied memslots/device-tree identifiers. */
-	if (!is_realm_world() || !realm || !realm->client_vmid ||
+	/* Normal-VM sharing is enabled by the KVM HVC transport. */
+	if (!opencca_normal_vm() || !realm || !realm->client_vmid ||
 	    !realm->channel || !realm->notify || !realm->subscribe ||
 	    !realm->unsubscribe || !realm->arm)
 		return -EPERM;

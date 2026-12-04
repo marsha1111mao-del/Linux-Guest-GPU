@@ -36,6 +36,98 @@
 #define PANTHOR_VMSHM_MSG_VM_SYNC_RSP 0x50547d53U
 #define PANTHOR_VMSHM_MSG_RMM_TASK_REQ 0x50547c52U
 #define PANTHOR_VMSHM_MSG_RMM_TASK_RSP 0x50547c53U
+/* Normal-VM Client BO mapping: the Client owns the pages and passes its
+ * Guest GPA; the Proxy translates them through the KVM client_gpa_to_hpa
+ * HVC and installs real GPU PTEs. */
+#define PANTHOR_VMSHM_MSG_VM_BIND_GPA_REQ 0x50547e52U
+#define PANTHOR_VMSHM_MSG_VM_BIND_GPA_RSP 0x50547e53U
+#define PANTHOR_VMSHM_MSG_NATIVE_HEAP_REQ 0x50547f52U
+#define PANTHOR_VMSHM_MSG_NATIVE_HEAP_RSP 0x50547f53U
+
+struct panthor_vmshm_native_heap_req {
+	__u64 session_id;
+	__u32 destroy;
+	__u32 handle;
+	struct drm_panthor_tiler_heap_create args;
+};
+
+struct panthor_vmshm_native_heap_rsp {
+	__s32 ret;
+	__u32 pad;
+	struct drm_panthor_tiler_heap_create args;
+};
+/* Normal-VM native submit: the Client's command list goes to the Proxy's
+ * native panthor_sched; the Proxy's dma_fence writes the completion cookie
+ * (carried in req.pad) into the shared completion page. */
+#define PANTHOR_VMSHM_MSG_GROUP_SUBMIT_REQ 0x50546c52U /* "PTlR" */
+#define PANTHOR_VMSHM_MSG_GROUP_SUBMIT_RSP 0x50546c53U /* "PTlS" */
+#define PANTHOR_VMSHM_MAX_GROUP_SUBMITS 6
+#define PANTHOR_VMSHM_MAX_GROUP_SUBMIT_SYNCS 16
+
+struct panthor_vmshm_group_submit_job {
+	__u32 queue_index;
+	__u32 stream_size;
+	__u64 stream_addr;
+	__u32 latest_flush;
+	__u32 sync_start;
+	__u32 sync_count;
+	__u32 pad;
+};
+
+struct panthor_vmshm_group_submit_sync {
+	__u32 flags;
+	__u32 client_syncobj_handle;
+	__u64 timeline_value;
+};
+
+struct panthor_vmshm_group_submit_req {
+	__u64 session_id;
+	__u32 client_group_handle;
+	__u32 job_count;
+	__u32 sync_count;
+	__u32 pad; /* completion cookie (Client task handle) */
+	struct panthor_vmshm_group_submit_job jobs[PANTHOR_VMSHM_MAX_GROUP_SUBMITS];
+	struct panthor_vmshm_group_submit_sync syncs[PANTHOR_VMSHM_MAX_GROUP_SUBMIT_SYNCS];
+};
+
+struct panthor_vmshm_group_submit_rsp {
+	__s32 ret;
+	__u32 proxy_group_handle;
+	__u32 job_count;
+	__u32 sync_count;
+};
+
+struct panthor_vmshm_completion_slot {
+	__u64 cookie;
+	__s32 status;
+	__u32 pad;
+};
+
+struct panthor_vmshm_completion_page {
+	__u64 producer;
+	struct panthor_vmshm_completion_slot slots[255];
+};
+
+struct panthor_vmshm_vm_bind_gpa_req {
+	__u64 session_id;
+	__u32 client_vm_id;
+	__u32 flags;
+	__u64 va;
+	__u64 size;
+	__u64 allocation_id;
+	__u64 allocation_offset;
+	__u64 sequence;
+	__u64 mapping_version;
+	__u32 extent_count;
+	__u32 reserved;
+};
+
+struct panthor_vmshm_vm_bind_gpa_rsp {
+	__s32 ret;
+	__u32 proxy_vm_id;
+	__u64 sequence;
+	__u64 mapping_version;
+};
 
 #define PANTHOR_VMSHM_FEATURE_RMM_MEMORY (1ULL << 10)
 #define PANTHOR_VMSHM_FEATURE_RMM_TASK_CONTROL (1ULL << 11)
@@ -44,6 +136,7 @@
 #define PANTHOR_VMSHM_FEATURE_RMM_DIRECT_MAP (1ULL << 14)
 #define PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH_LIVE (1ULL << 15)
 #define PANTHOR_VMSHM_FEATURE_RMM_TASK_OBSERVER (1ULL << 16)
+#define PANTHOR_VMSHM_FEATURE_NORMAL_VM (1ULL << 17)
 
 /* Retired action IDs 1, 2, 4 and 5 must not be reused. */
 #define PANTHOR_VMSHM_RMM_TASK_QUIESCE 3U
@@ -268,6 +361,7 @@ static_assert(sizeof(struct panthor_vmshm_rmm_task_req) == 40);
 static_assert(sizeof(struct panthor_vmshm_rmm_task_rsp) == 24);
 
 struct panthor_vmshm_session;
+struct dma_fence;
 
 #if IS_ENABLED(CONFIG_DRM_PANTHOR)
 int panthor_vmshm_session_open(struct panthor_vmshm_session **session);
@@ -277,11 +371,35 @@ int panthor_vmshm_dev_query(const struct panthor_vmshm_dev_query_req *req,
 int panthor_vmshm_vm_create_private(struct panthor_vmshm_session *session,
 				    struct drm_panthor_vm_create *args,
 				    u64 channel, u64 context);
+int panthor_vmshm_vm_create(struct panthor_vmshm_session *session,
+			    struct drm_panthor_vm_create *args);
 int panthor_vmshm_vm_destroy(struct panthor_vmshm_session *session,
 			     __u32 vm_id);
 int panthor_vmshm_vm_bind(struct panthor_vmshm_session *session, __u32 vm_id,
 			  struct drm_panthor_vm_bind_op *op,
 			  __u64 mapping_version);
+int panthor_vmshm_vm_bind_gpa(struct panthor_vmshm_session *session,
+			      __u32 vm_id, __u64 va, const __u64 *hpas,
+			      __u32 pages, __u32 flags, __u64 mapping_version);
+int panthor_vmshm_vm_unmap_gpa(struct panthor_vmshm_session *session,
+			       __u32 vm_id, __u64 va, __u64 size);
+int panthor_vmshm_group_submit(struct panthor_vmshm_session *session,
+			       __u32 group_handle,
+			       const struct drm_panthor_queue_submit *jobs,
+			       const struct drm_panthor_sync_op *syncs,
+			       const __u32 *sync_starts,
+			       const __u32 *sync_counts,
+			       __u32 job_count, struct dma_fence **done_fence);
+int panthor_vmshm_group_create(struct panthor_vmshm_session *session,
+			       struct drm_panthor_group_create *args,
+			       const struct drm_panthor_queue_create *queues);
+int panthor_vmshm_group_destroy(struct panthor_vmshm_session *session,
+				__u32 group_handle);
+void panthor_vmshm_core_masks(struct panthor_vmshm_session *session,
+			      u64 *shader_present, u64 *tiler_present);
+int panthor_vmshm_native_heap(struct panthor_vmshm_session *session,
+			      struct drm_panthor_tiler_heap_create *args,
+			      u32 destroy_handle);
 int panthor_vmshm_vm_get_state(struct panthor_vmshm_session *session,
 			       __u32 vm_id, __u32 *state);
 int panthor_vmshm_bo_import_private(struct panthor_vmshm_session *session,

@@ -4,6 +4,7 @@
 /* Copyright 2019 Collabora ltd. */
 
 #include <linux/list.h>
+#include <linux/dma-fence-array.h>
 #include <linux/atomic.h>
 #include <linux/kstrtox.h>
 #include <linux/ktime.h>
@@ -1465,10 +1466,8 @@ int panthor_vmshm_session_open(struct panthor_vmshm_session **session)
 
 	if (!ptdev)
 		return -ENODEV;
-	if (!ptdev->rmm_service) {
-		drm_dev_put(&ptdev->base);
-		return -EOPNOTSUPP;
-	}
+	/* The normal-VM Proxy is the real GPU owner (no RMM service mode);
+	 * the vmshm session is its native driver session. */
 
 	if (!try_module_get(THIS_MODULE)) {
 		ret = -EINVAL;
@@ -1503,12 +1502,17 @@ int panthor_vmshm_session_open(struct panthor_vmshm_session **session)
 	ret = panthor_vm_pool_create(pfile);
 	if (ret)
 		goto err_gem_idr_destroy;
+	ret = panthor_group_pool_create(pfile);
+	if (ret)
+		goto err_destroy_vm_pool;
 
 	vmshm_session->pfile = pfile;
 	vmshm_session->file.driver_priv = pfile;
 	*session = vmshm_session;
 	return 0;
 
+err_destroy_vm_pool:
+	panthor_vm_pool_destroy(pfile);
 err_gem_idr_destroy:
 	idr_destroy(&vmshm_session->file.object_idr);
 
@@ -1542,6 +1546,7 @@ void panthor_vmshm_session_close(struct panthor_vmshm_session *session)
 	}
 
 	ptdev = pfile->ptdev;
+	panthor_group_pool_destroy(pfile);
 	panthor_vm_pool_destroy(pfile);
 	if (session->gem_idr_init) {
 		panthor_vmshm_release_gem_handles(session);
@@ -1575,6 +1580,29 @@ int panthor_vmshm_vm_create_private(struct panthor_vmshm_session *session,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(panthor_vmshm_vm_create_private);
+
+/* Normal-VM Client VM: a real native GPUVM with page tables, so the Proxy
+ * can install Client BO PTEs from the HPAs returned by client_gpa_to_hpa. */
+int panthor_vmshm_vm_create(struct panthor_vmshm_session *session,
+			    struct drm_panthor_vm_create *args)
+{
+	struct panthor_file *pfile;
+	int cookie, ret;
+
+	if (!session || !session->pfile || !args)
+		return -EINVAL;
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+	ret = panthor_vm_pool_create_vm(pfile->ptdev, pfile->vms, args);
+	if (ret >= 0) {
+		args->id = ret;
+		ret = 0;
+	}
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_vm_create);
 
 int panthor_vmshm_bo_import_private(struct panthor_vmshm_session *session,
 		struct drm_panthor_bo_create *args, u64 channel, u64 private_handle)
@@ -1666,6 +1694,81 @@ out_dev_exit:
 }
 EXPORT_SYMBOL_GPL(panthor_vmshm_vm_bind);
 
+/*
+ * Normal-VM Client BO mapping. The Proxy resolved the Client's GPA segments
+ * into HPAs with the host client_gpa_to_hpa HVC; here they become real GPU
+ * page table entries. There is no RMM and no GEM backing to update.
+ */
+int panthor_vmshm_vm_bind_gpa(struct panthor_vmshm_session *session,
+			      __u32 vm_id, __u64 va, const __u64 *hpas,
+			      __u32 pages, __u32 flags, __u64 mapping_version)
+{
+	struct panthor_file *pfile;
+	struct panthor_vm *vm;
+	int prot = 0;
+	int cookie, ret;
+
+	if (!session || !session->pfile || !hpas || !pages ||
+	    !mapping_version || (va & ~PAGE_MASK))
+		return -EINVAL;
+
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+	vm = panthor_vm_pool_get_vm(pfile->vms, vm_id);
+	if (!vm) {
+		ret = -EINVAL;
+		goto out_dev_exit;
+	}
+
+	if (flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC)
+		prot |= IOMMU_NOEXEC;
+	if (!(flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED))
+		prot |= IOMMU_CACHE;
+	if (flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY)
+		prot |= IOMMU_READ;
+	else
+		prot |= IOMMU_READ | IOMMU_WRITE;
+
+	dma_resv_lock(panthor_vm_resv(vm), NULL);
+	ret = panthor_vm_map_client_paddr(vm, va, hpas, pages, prot);
+	dma_resv_unlock(panthor_vm_resv(vm));
+	panthor_vm_put(vm);
+out_dev_exit:
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_vm_bind_gpa);
+
+int panthor_vmshm_vm_unmap_gpa(struct panthor_vmshm_session *session,
+			       __u32 vm_id, __u64 va, __u64 size)
+{
+	struct panthor_file *pfile;
+	struct panthor_vm *vm;
+	int cookie, ret;
+
+	if (!session || !session->pfile)
+		return -EINVAL;
+
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+	vm = panthor_vm_pool_get_vm(pfile->vms, vm_id);
+	if (!vm) {
+		ret = -EINVAL;
+		goto out_dev_exit;
+	}
+
+	dma_resv_lock(panthor_vm_resv(vm), NULL);
+	ret = panthor_vm_unmap_client_range(vm, va, size);
+	dma_resv_unlock(panthor_vm_resv(vm));
+	panthor_vm_put(vm);
+out_dev_exit:
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_vm_unmap_gpa);
+
 int panthor_vmshm_vm_get_state(struct panthor_vmshm_session *session,
 				       __u32 vm_id, __u32 *state)
 {
@@ -1698,6 +1801,197 @@ out_dev_exit:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(panthor_vmshm_vm_get_state);
+
+/* Normal-VM native group create/destroy (no RMM reservation). */
+int panthor_vmshm_group_create(struct panthor_vmshm_session *session,
+			       struct drm_panthor_group_create *args,
+			       const struct drm_panthor_queue_create *queues)
+{
+	struct panthor_file *pfile;
+	int cookie, ret;
+
+	if (!session || !session->pfile || !args || !queues)
+		return -EINVAL;
+	if (!args->queues.count ||
+	    args->queues.count > PANTHOR_VMSHM_MAX_GROUP_QUEUES)
+		return -EINVAL;
+	if (args->priority > PANTHOR_GROUP_PRIORITY_MEDIUM)
+		return -EACCES;
+
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+
+	ret = panthor_group_create(pfile, args, queues);
+	if (ret >= 0) {
+		args->group_handle = ret;
+		ret = 0;
+	}
+
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_group_create);
+
+void panthor_vmshm_core_masks(struct panthor_vmshm_session *session,
+			      u64 *shader_present, u64 *tiler_present)
+{
+	struct panthor_device *ptdev;
+
+	if (!session || !session->pfile || !shader_present || !tiler_present)
+		return;
+	ptdev = session->pfile->ptdev;
+	*shader_present = ptdev->gpu_info.shader_present;
+	*tiler_present = ptdev->gpu_info.tiler_present;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_core_masks);
+
+int panthor_vmshm_group_destroy(struct panthor_vmshm_session *session,
+				__u32 group_handle)
+{
+	struct panthor_file *pfile;
+	int cookie, ret;
+
+	if (!session || !session->pfile || !group_handle)
+		return -EINVAL;
+
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+
+	ret = panthor_group_destroy(pfile, group_handle);
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_group_destroy);
+
+/*
+ * Normal-VM native submit. The Proxy receives the Client's command list over
+ * the xshm ring and pushes it through the native scheduler; the job's
+ * dma_fence drives the shared completion page.
+ */
+int panthor_vmshm_group_submit(struct panthor_vmshm_session *session,
+			       __u32 group_handle,
+			       const struct drm_panthor_queue_submit *jobs,
+			       const struct drm_panthor_sync_op *syncs,
+			       const __u32 *sync_starts,
+			       const __u32 *sync_counts,
+			       __u32 job_count, struct dma_fence **done_fence)
+{
+	struct panthor_file *pfile;
+	struct panthor_submit_ctx ctx;
+	struct dma_fence **fences;
+	struct dma_fence_array *completion;
+	int ret = 0, cookie;
+	u32 i;
+
+	if (!session || !session->pfile || !group_handle || !jobs ||
+	    !sync_starts || !sync_counts)
+		return -EINVAL;
+	if (!job_count || job_count > PANTHOR_VMSHM_MAX_GROUP_SUBMITS)
+		return -EINVAL;
+
+	for (i = 0; i < job_count; i++) {
+		u32 sync_start = sync_starts[i];
+		u32 sync_count = sync_counts[i];
+		u32 j;
+
+		if (sync_count &&
+		    (!syncs ||
+		     sync_start >= PANTHOR_VMSHM_MAX_GROUP_SUBMIT_SYNCS ||
+		     sync_count > PANTHOR_VMSHM_MAX_GROUP_SUBMIT_SYNCS ||
+		     sync_start > PANTHOR_VMSHM_MAX_GROUP_SUBMIT_SYNCS - sync_count))
+			return -EINVAL;
+
+		for (j = 0; j < sync_count; j++) {
+			ret = panthor_check_sync_op(&syncs[sync_start + j]);
+			if (ret)
+				return ret;
+		}
+	}
+
+	pfile = session->pfile;
+	if (!drm_dev_enter(&pfile->ptdev->base, &cookie))
+		return -ENODEV;
+
+	ret = panthor_submit_ctx_init(&ctx, &session->file, job_count);
+	if (ret)
+		goto out_dev_exit;
+
+	for (i = 0; i < job_count; i++) {
+		struct drm_sched_job *job;
+		const struct drm_panthor_sync_op *job_syncs = NULL;
+
+		job = panthor_job_create(pfile, group_handle, &jobs[i]);
+		if (IS_ERR(job)) {
+			ret = PTR_ERR(job);
+			goto out_cleanup_submit_ctx;
+		}
+
+		if (sync_counts[i])
+			job_syncs = &syncs[sync_starts[i]];
+
+		ret = panthor_submit_ctx_add_job(&ctx, i, job, &jobs[i].syncs);
+		if (ret)
+			goto out_cleanup_submit_ctx;
+	}
+
+	ret = panthor_submit_ctx_collect_jobs_signal_ops(&ctx);
+	if (ret)
+		goto out_cleanup_submit_ctx;
+
+	if (job_count > 0) {
+		struct panthor_vm *vm = panthor_job_vm(ctx.jobs[0].job);
+
+		drm_exec_until_all_locked(&ctx.exec)
+		{
+			ret = panthor_vm_prepare_mapped_bos_resvs(&ctx.exec, vm,
+								  job_count);
+		}
+		if (ret)
+			goto out_cleanup_submit_ctx;
+
+		ret = panthor_vm_sync_mapped_bos(vm, DMA_TO_DEVICE);
+		if (ret)
+			goto out_cleanup_submit_ctx;
+	}
+
+	ret = panthor_submit_ctx_add_deps_and_arm_jobs(&ctx);
+	if (ret)
+		goto out_cleanup_submit_ctx;
+
+	/* Capture every queue's scheduler fence before push transfers the jobs
+	 * and clears ctx.jobs[].job. A batch completes after all queues finish. */
+	fences = kcalloc(job_count, sizeof(*fences), GFP_KERNEL);
+	if (!fences) {
+		ret = -ENOMEM;
+		goto out_cleanup_submit_ctx;
+	}
+	for (i = 0; i < job_count; i++)
+		fences[i] = dma_fence_get(&ctx.jobs[i].job->s_fence->finished);
+	completion = dma_fence_array_create(job_count, fences,
+					    dma_fence_context_alloc(1), 1, false);
+	if (!completion) {
+		for (i = 0; i < job_count; i++)
+			dma_fence_put(fences[i]);
+		kfree(fences);
+		ret = -ENOMEM;
+		goto out_cleanup_submit_ctx;
+	}
+	panthor_submit_ctx_push_jobs(&ctx, panthor_job_update_resvs);
+	if (done_fence)
+		*done_fence = &completion->base;
+	else
+		dma_fence_put(&completion->base);
+
+out_cleanup_submit_ctx:
+	panthor_submit_ctx_cleanup(&ctx, panthor_job_put);
+
+out_dev_exit:
+	drm_dev_exit(cookie);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_group_submit);
 
 #define PANTHOR_VM_CREATE_FLAGS 0
 
@@ -2081,6 +2375,19 @@ out_put_vm:
 	panthor_vm_put(vm);
 	return ret;
 }
+
+int panthor_vmshm_native_heap(struct panthor_vmshm_session *session,
+			      struct drm_panthor_tiler_heap_create *args,
+			      u32 destroy_handle)
+{
+	struct drm_panthor_tiler_heap_destroy destroy = { .handle = destroy_handle };
+	struct drm_device *dev = &session->pfile->ptdev->base;
+
+	if (destroy_handle)
+		return panthor_ioctl_tiler_heap_destroy(dev, &destroy, &session->file);
+	return panthor_ioctl_tiler_heap_create(dev, args, &session->file);
+}
+EXPORT_SYMBOL_GPL(panthor_vmshm_native_heap);
 
 static int panthor_ioctl_vm_bind_async(struct drm_device *ddev,
 				       struct drm_panthor_vm_bind *args,

@@ -238,6 +238,7 @@ struct arm_lpae_io_pgtable {
 	DECLARE_HASHTABLE(panthor_table_pte_map, 10);
 	DECLARE_HASHTABLE(panthor_gpa_hpa_map, 12);
 	struct panthor_passthrough_stats panthor_stats;
+	const phys_addr_t *panthor_leaf_hpas;
 };
 
 static bool panthor_pt_timing_enabled;
@@ -1053,7 +1054,10 @@ static int __arm_panthor_lpae_init_pte(struct arm_lpae_io_pgtable *data,
 		pte |= ARM_LPAE_PTE_TYPE_BLOCK;
 
 	phase_start = panthor_pt_timing_start(timing);
-	hpas = kcalloc(num_entries, sizeof(*hpas), GFP_KERNEL);
+	if (data->panthor_leaf_hpas)
+		hpas = (phys_addr_t *)data->panthor_leaf_hpas + (paddr >> PAGE_SHIFT);
+	else
+		hpas = kcalloc(num_entries, sizeof(*hpas), GFP_KERNEL);
 	panthor_pt_timing_accum(&data->panthor_stats.init_pte_alloc_hpas_ns,
 				phase_start);
 	if (!hpas) {
@@ -1062,8 +1066,12 @@ static int __arm_panthor_lpae_init_pte(struct arm_lpae_io_pgtable *data,
 	}
 
 	phase_start = panthor_pt_timing_start(timing);
-	ret = panthor_gpa_to_hpa_batch(data, paddr, sz, num_entries, hpas,
-				       PANTHOR_GPA2HPA_CACHE_NONE);
+	if (data->panthor_leaf_hpas) {
+		ret = 0;
+	} else {
+		ret = panthor_gpa_to_hpa_batch(data, paddr, sz, num_entries, hpas,
+					       PANTHOR_GPA2HPA_CACHE_NONE);
+	}
 	panthor_pt_timing_accum(&data->panthor_stats.init_pte_translate_ns,
 				phase_start);
 	if (ret)
@@ -1096,7 +1104,8 @@ out_free_hpas:
 	if (ret && translated)
 		panthor_realm_gpu_revoke_hpas(data, hpas, num_entries);
 	phase_start = panthor_pt_timing_start(timing);
-	kfree(hpas);
+	if (!data->panthor_leaf_hpas)
+		kfree(hpas);
 	panthor_pt_timing_accum(&data->panthor_stats.init_pte_free_hpas_ns,
 				phase_start);
 out_record_total:
@@ -1539,6 +1548,33 @@ static int arm_panthor_lpae_map_pages(struct io_pgtable_ops *ops,
 
 	return ret;
 }
+
+int io_pgtable_panthor_map_hpas(struct io_pgtable_ops *ops, unsigned long iova,
+			      const phys_addr_t *hpas, size_t pages,
+			      int prot, gfp_t gfp, size_t *mapped)
+{
+	struct arm_lpae_io_pgtable *data = io_pgtable_ops_to_data(ops);
+	size_t done = 0;
+	int ret = 0;
+
+	/* Each call fills the remainder of an L3 table and syncs its PTEs
+	 * together. HPA pages may be physically discontiguous. */
+	while (done < pages) {
+		unsigned long va = iova + done * SZ_4K;
+		size_t count = min_t(size_t, pages - done,
+				     512 - ((va >> 12) & 511));
+
+		data->panthor_leaf_hpas = hpas + done;
+		ret = arm_panthor_lpae_map_pages(ops, va, 0, SZ_4K, count,
+						 prot, gfp, mapped);
+		if (ret)
+			break;
+		done += count;
+	}
+	data->panthor_leaf_hpas = NULL;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(io_pgtable_panthor_map_hpas);
 
 static int arm_lpae_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 			      phys_addr_t paddr, size_t pgsize, size_t pgcount,

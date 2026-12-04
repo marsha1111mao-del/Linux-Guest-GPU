@@ -18,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/refcount.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -26,6 +27,8 @@
 #include <linux/workqueue.h>
 #include <linux/panthor_vmshm.h>
 #include <linux/realm_gpu.h>
+#include <linux/opencca_hvc.h>
+#include <linux/dma-fence.h>
 #include <linux/realm_xshm.h>
 
 #define PANTHOR_PROXY_SEND_RETRIES 1000
@@ -36,6 +39,9 @@
 #define PANTHOR_PROXY_MAX_BOS_PER_SESSION 4096
 #define PANTHOR_PROXY_MAX_GROUPS_PER_SESSION 128
 #define PANTHOR_PROXY_RPC_STATS_MAX 40
+#define PANTHOR_PROXY_TRANSLATION_MAX_SLOTS 16
+#define PANTHOR_PROXY_TRANSLATION_MAX_PAGES \
+	(256UL * SZ_1M / PAGE_SIZE)
 
 struct panthor_proxy_vm {
 	u32 client_vm_id;
@@ -50,6 +56,7 @@ struct panthor_proxy_vm {
 struct panthor_proxy_bo {
 	u32 client_bo_handle;
 	u32 proxy_bo_handle;
+	u64 allocation_id;
 };
 
 struct panthor_proxy_group {
@@ -58,10 +65,20 @@ struct panthor_proxy_group {
 	u32 proxy_vm_id;
 	u64 private_group;
 	u32 queue_count;
-	bool irq_probed;
+};
+
+struct panthor_proxy_translation {
+	struct list_head link;
+	u64 allocation_id, offset, bytes;
+	u32 client_vm_id;
+	u64 *hpas;
 };
 
 struct panthor_proxy_session {
+	struct list_head translations;
+	unsigned long translation_pages;
+	u32 translation_slots;
+	u64 translation_hits, translation_misses;
 	struct list_head node;
 	u64 session_id;
 	u32 owner_vmid;
@@ -71,7 +88,6 @@ struct panthor_proxy_session {
 	struct xarray vms;
 	struct xarray bos;
 	struct xarray groups;
-	unsigned long irq_group_cursor;
 	refcount_t refcnt;
 	bool closing;
 };
@@ -117,22 +133,6 @@ static atomic_t panthor_proxy_active_sessions = ATOMIC_INIT(0);
 static struct panthor_proxy_session_budget
 	panthor_proxy_session_budgets[PANTHOR_PROXY_MAX_SESSIONS];
 static bool panthor_proxy_session_id_exhausted;
-static void panthor_proxy_irq_work(struct work_struct *work);
-static DECLARE_DELAYED_WORK(panthor_proxy_irq_worker, panthor_proxy_irq_work);
-static bool panthor_proxy_irq_stopping;
-static bool panthor_proxy_irq_probe;
-static u64 panthor_proxy_irq_cursor;
-module_param_named(irq_probe, panthor_proxy_irq_probe, bool, 0400);
-MODULE_PARM_DESC(
-	irq_probe,
-	"Run fixed rejected-event-statement probes on the first observed event");
-
-static void panthor_proxy_irq_kick(void)
-{
-	if (!READ_ONCE(panthor_proxy_irq_stopping))
-		schedule_delayed_work(&panthor_proxy_irq_worker,
-				      msecs_to_jiffies(2));
-}
 static DEFINE_SPINLOCK(panthor_proxy_rpc_stats_lock);
 static bool panthor_proxy_rpc_stats_enabled;
 static struct panthor_proxy_rpc_stats panthor_proxy_rpc_stats_data;
@@ -214,7 +214,7 @@ static void panthor_proxy_rpc_stats_dump_current_if_enabled(const char *reason)
 	if (!enabled)
 		return;
 
-	pr_info("panthor-proxy: [MZH][PANTHOR_PROXY_RPC_STATS_SNAPSHOT] reason=%s\n",
+	pr_debug("panthor-proxy: [MZH][PANTHOR_PROXY_RPC_STATS_SNAPSHOT] reason=%s\n",
 		reason ? reason : "unspecified");
 	panthor_proxy_rpc_stats_dump_snapshot(&snapshot);
 }
@@ -332,6 +332,7 @@ panthor_proxy_session_create(struct proxy_comm_vmshm_channel *channel,
 
 	session->owner_vmid = owner_vmid;
 	mutex_init(&session->lock);
+	INIT_LIST_HEAD(&session->translations);
 	xa_init_flags(&session->vms, XA_FLAGS_ALLOC1);
 	xa_init_flags(&session->bos, XA_FLAGS_ALLOC1);
 	xa_init_flags(&session->groups, XA_FLAGS_ALLOC1);
@@ -378,6 +379,7 @@ static void panthor_proxy_session_release(struct panthor_proxy_session *session)
 {
 	struct panthor_proxy_bo *bo;
 	struct panthor_proxy_group *group;
+	struct panthor_proxy_translation *translation, *tmp;
 	struct panthor_proxy_vm *vm;
 	unsigned long i;
 	u32 leftover_bos = 0, leftover_vms = 0, leftover_groups = 0;
@@ -386,6 +388,14 @@ static void panthor_proxy_session_release(struct panthor_proxy_session *session)
 	if (!session)
 		return;
 	owner_vmid = session->owner_vmid;
+	list_for_each_entry_safe(translation, tmp, &session->translations, link) {
+		list_del(&translation->link);
+		kvfree(translation->hpas);
+		kfree(translation);
+	}
+	if (panthor_proxy_rpc_stats_is_enabled())
+		pr_notice("normal-vm: HPA_CACHE hits=%llu misses=%llu\n",
+			  session->translation_hits, session->translation_misses);
 
 	/* These are metadata reservations. Only the Client/RMM lifecycle can
 	 * release private groups, mappings and backing pages.
@@ -408,7 +418,7 @@ static void panthor_proxy_session_release(struct panthor_proxy_session *session)
 	}
 	xa_destroy(&session->vms);
 	if (leftover_bos || leftover_vms || leftover_groups)
-		pr_info("panthor-proxy: SESSION_RELEASE session=%llu leftover_bos=%u leftover_vms=%u leftover_groups=%u\n",
+		pr_debug("panthor-proxy: SESSION_RELEASE session=%llu leftover_bos=%u leftover_vms=%u leftover_groups=%u\n",
 			session->session_id, leftover_bos, leftover_vms,
 			leftover_groups);
 
@@ -424,110 +434,41 @@ static void panthor_proxy_session_put(struct panthor_proxy_session *session)
 		panthor_proxy_session_release(session);
 }
 
-static void panthor_proxy_irq_work(struct work_struct *work)
+static void
+panthor_proxy_translation_release_locked(struct panthor_proxy_session *session,
+					 struct panthor_proxy_translation *t)
 {
-	struct panthor_proxy_session *batch[8], *session;
-	unsigned int count = 0;
-	bool sessions_remain;
-	(void)work;
-	mutex_lock(&panthor_proxy_sessions_lock);
-	sessions_remain = !list_empty(&panthor_proxy_sessions);
-	list_for_each_entry(session, &panthor_proxy_sessions, node) {
-		if (count == ARRAY_SIZE(batch))
-			break;
-		if (session->session_id <= panthor_proxy_irq_cursor ||
-		    READ_ONCE(session->closing) ||
-		    !refcount_inc_not_zero(&session->refcnt))
-			continue;
-		batch[count++] = session;
-	}
-	panthor_proxy_irq_cursor = count ? batch[count - 1]->session_id : 0;
-	mutex_unlock(&panthor_proxy_sessions_lock);
-	for (unsigned int i = 0; i < count; i++) {
-		struct panthor_proxy_group *group;
-		unsigned long index;
-		unsigned long visited = 0;
-		unsigned int budget = 8;
-		bool exhausted = false;
-		session = batch[i];
-		mutex_lock(&session->lock);
-		if (READ_ONCE(session->closing))
-			goto unlock;
-		xa_for_each(&session->groups, index, group) {
-			struct realm_gpu_call event = {
-				.operation = REALM_GPU_GROUP_IRQ_PEEK,
-				.handle = group->private_group,
-				.args = { proxy_comm_vmshm_channel_rmm_channel(
-					session->channel) }
-			};
-			int ret;
-			if (visited++ < session->irq_group_cursor)
-				continue;
-			if (!budget--) {
-				exhausted = true;
-				break;
-			}
-			if (!group->private_group || !event.args[0])
-				continue;
-			ret = realm_gpu_private_call(&event);
-			if (ret || event.status == 1) {
-				continue;
-			}
-			if (event.status)
-				continue;
-			struct realm_gpu_call claim = {
-				.operation = REALM_GPU_GROUP_IRQ_CLAIM,
-				.handle = group->private_group,
-				.args = { event.args[0], event.result[0],
-					  event.result[1],
-					  (event.result[2] &
-					   REALM_GPU_IRQ_EVENT_FAULT) ?
-						  REALM_GPU_IRQ_FAULT :
-						  REALM_GPU_IRQ_PROGRESS,
-					  event.result[3] }
-			};
-			if (READ_ONCE(panthor_proxy_irq_probe) &&
-			    !group->irq_probed) {
-				struct realm_gpu_call bad = claim;
-				bad.args[1]++;
-				if (realm_gpu_private_call(&bad) ||
-				    (bad.status != 1 && bad.status != 2))
-					goto probe_failed;
-				bad = claim;
-				bad.args[2]++;
-				if (realm_gpu_private_call(&bad) ||
-				    (bad.status != 1 && bad.status != 2))
-					goto probe_failed;
-				bad = claim;
-				bad.args[4]++;
-				if (realm_gpu_private_call(&bad) ||
-				    (bad.status != 1 && bad.status != 2))
-					goto probe_failed;
-			}
-			if (realm_gpu_private_call(&claim) || claim.status)
-				continue;
-			if (READ_ONCE(panthor_proxy_irq_probe) &&
-			    !group->irq_probed) {
-				struct realm_gpu_call replay = claim;
-				if (realm_gpu_private_call(&replay) ||
-				    (replay.status != 1 && replay.status != 2))
-					goto probe_failed;
-				group->irq_probed = true;
-				pr_info("GPU_IRQ_PROXY_STATEMENT=PASS future/binding/device/replay rejected legitimate_claim accepted source=%lu\n",
-					(unsigned long)(event.result[2] & 7));
-			}
-			continue;
-probe_failed:
-			pr_err("GPU_IRQ_PROXY_STATEMENT=FAIL\n");
-		}
-		session->irq_group_cursor = exhausted ? visited - 1 : 0;
-unlock:
-		mutex_unlock(&session->lock);
-		panthor_proxy_session_put(session);
-	}
-	if (sessions_remain)
-		panthor_proxy_irq_kick();
+	list_del(&t->link);
+	session->translation_pages -= t->bytes >> PAGE_SHIFT;
+	session->translation_slots--;
+	kvfree(t->hpas);
+	kfree(t);
 }
+
+static void
+panthor_proxy_translation_drop_vm_locked(struct panthor_proxy_session *session,
+					 u32 client_vm_id)
+{
+	struct panthor_proxy_translation *t, *tmp;
+
+	list_for_each_entry_safe(t, tmp, &session->translations, link)
+		if (t->client_vm_id == client_vm_id)
+			panthor_proxy_translation_release_locked(session, t);
+}
+
+static void
+panthor_proxy_translation_evict_lru_locked(
+	struct panthor_proxy_session *session)
+{
+	struct panthor_proxy_translation *t = NULL;
+
+	if (list_empty(&session->translations))
+		return;
+	t = list_first_entry(&session->translations,
+			     struct panthor_proxy_translation, link);
+	panthor_proxy_translation_release_locked(session, t);
+}
+
 
 static int panthor_proxy_session_destroy(u64 session_id, u32 requester_vmid)
 {
@@ -638,10 +579,7 @@ panthor_proxy_session_vm_create(struct panthor_proxy_session *session,
 		return -ENOMEM;
 
 	mutex_lock(&session->lock);
-	ret = panthor_vmshm_vm_create_private(
-		session->real_session, &args,
-		proxy_comm_vmshm_channel_rmm_channel(session->channel),
-		private_context);
+	ret = panthor_vmshm_vm_create(session->real_session, &args);
 	if (ret)
 		goto err_unlock;
 
@@ -701,6 +639,7 @@ panthor_proxy_session_vm_destroy(struct panthor_proxy_session *session,
 		mutex_unlock(&session->lock);
 		return ret;
 	}
+	panthor_proxy_translation_drop_vm_locked(session, client_vm_id);
 	xa_erase(&session->vms, client_vm_id);
 	if (proxy_vm_id)
 		*proxy_vm_id = vm->proxy_vm_id;
@@ -755,32 +694,29 @@ panthor_proxy_session_bo_create(struct panthor_proxy_session *session,
 		return -ENOMEM;
 
 	mutex_lock(&session->lock);
-	ret = panthor_proxy_session_translate_vm_locked(
-		session, req->client_exclusive_vm_id, &args.exclusive_vm_id);
-	if (ret)
-		goto err_unlock;
-	ret = panthor_vmshm_bo_import_private(
-		session->real_session, &args,
-		proxy_comm_vmshm_channel_rmm_channel(session->channel),
-		private_handle);
-	if (ret)
-		goto err_unlock;
+	/*
+	 * Normal-VM: Client BOs stay in the Client's Guest RAM and are mapped
+	 * into the GPU page tables by VM_BIND_GPA, so there is no Proxy GEM
+	 * import. Only the handle namespace is mirrored here.
+	 */
+	args.handle = 0;
 	ret = xa_alloc(&session->bos, &client_bo_handle, bo,
 		       XA_LIMIT(1, PANTHOR_PROXY_MAX_BOS_PER_SESSION),
 		       GFP_KERNEL);
 	if (ret)
-		goto err_destroy_proxy_bo;
+		goto err_unlock;
+	/* Non-zero mirror handle; there is no Proxy GEM object behind it. */
+	args.handle = client_bo_handle;
 
 	bo->client_bo_handle = client_bo_handle;
 	bo->proxy_bo_handle = args.handle;
+	bo->allocation_id = private_handle;
 	rsp->client_bo_handle = client_bo_handle;
 	rsp->proxy_bo_handle = args.handle;
 	rsp->size = args.size;
 	mutex_unlock(&session->lock);
 	return 0;
 
-err_destroy_proxy_bo:
-	panthor_vmshm_bo_destroy(session->real_session, args.handle);
 err_unlock:
 	mutex_unlock(&session->lock);
 	kfree(bo);
@@ -792,7 +728,6 @@ panthor_proxy_session_bo_destroy(struct panthor_proxy_session *session,
 				 u32 client_bo_handle, u32 *proxy_bo_handle)
 {
 	struct panthor_proxy_bo *bo;
-	int ret;
 
 	if (!session || !client_bo_handle)
 		return -EINVAL;
@@ -803,15 +738,13 @@ panthor_proxy_session_bo_destroy(struct panthor_proxy_session *session,
 		mutex_unlock(&session->lock);
 		return -EINVAL;
 	}
-
-	ret = panthor_vmshm_bo_destroy(session->real_session,
-				       bo->proxy_bo_handle);
+	/* No Proxy GEM object to destroy in the normal-VM path. */
 	if (proxy_bo_handle)
 		*proxy_bo_handle = bo->proxy_bo_handle;
 	mutex_unlock(&session->lock);
 
 	kfree(bo);
-	return ret;
+	return 0;
 }
 
 static int panthor_proxy_session_group_create(
@@ -820,10 +753,12 @@ static int panthor_proxy_session_group_create(
 	struct panthor_vmshm_group_create_rsp *rsp)
 {
 	struct panthor_proxy_group *group, *existing;
-	struct realm_gpu_call validate;
+	struct drm_panthor_group_create native_args = { 0 };
 	struct panthor_proxy_vm *vm;
+	u64 shader_present, tiler_present;
 	u32 client_group_handle;
 	unsigned long index;
+	int native_handle;
 	int ret;
 
 	if (!session || !req || !rsp || !req->client_vm_id ||
@@ -856,34 +791,61 @@ static int panthor_proxy_session_group_create(
 		ret = -EINVAL;
 		goto err_unlock;
 	}
-	validate = (struct realm_gpu_call){
-		.operation = REALM_GPU_GROUP_VALIDATE,
-		.handle = req->private_group,
-		.args = { proxy_comm_vmshm_channel_rmm_channel(session->channel),
-			  vm->private_context, req->queue_count },
-	};
-
 	xa_for_each(&session->groups, index, existing) {
 		if (existing->private_group == req->private_group) {
 			ret = -EEXIST;
 			goto err_unlock;
 		}
 	}
-	ret = realm_gpu_private_call_checked(&validate);
-	if (ret)
+	/* Normal-VM: create the native Panthor group. There is no RMM
+	 * reservation; the Client's private VM is bound through the job's VM. */
+	native_args.priority = req->priority;
+	native_args.vm_id = vm->proxy_vm_id;
+	native_args.compute_core_mask = req->compute_core_mask;
+	native_args.fragment_core_mask = req->fragment_core_mask;
+	native_args.tiler_core_mask = req->tiler_core_mask;
+	/* The 1170 RMM group path did not require explicit core masks; the
+	 * native driver does. Default to the full device masks. */
+	panthor_vmshm_core_masks(session->real_session, &shader_present,
+				 &tiler_present);
+	if (!native_args.compute_core_mask)
+		native_args.compute_core_mask = shader_present;
+	if (!native_args.fragment_core_mask)
+		native_args.fragment_core_mask = shader_present;
+	if (!native_args.tiler_core_mask)
+		native_args.tiler_core_mask = tiler_present;
+	/* RK3588 shader_present is sparse (0x50005); keep only real cores. */
+	native_args.compute_core_mask &= shader_present;
+	native_args.fragment_core_mask &= shader_present;
+	native_args.tiler_core_mask &= tiler_present;
+	if (!native_args.compute_core_mask)
+		native_args.compute_core_mask = shader_present;
+	if (!native_args.fragment_core_mask)
+		native_args.fragment_core_mask = shader_present;
+	if (!native_args.tiler_core_mask)
+		native_args.tiler_core_mask = tiler_present;
+	native_args.max_compute_cores = min_t(u8, req->max_compute_cores,
+					     hweight64(native_args.compute_core_mask));
+	native_args.max_fragment_cores = min_t(u8, req->max_fragment_cores,
+					      hweight64(native_args.fragment_core_mask));
+	native_args.max_tiler_cores = min_t(u8, req->max_tiler_cores,
+					    hweight64(native_args.tiler_core_mask));
+	native_args.queues.count = req->queue_count;
+	native_args.queues.stride = sizeof(req->queues[0]);
+	native_args.queues.array = 0;
+	native_handle = panthor_vmshm_group_create(
+		session->real_session, &native_args, req->queues);
+	pr_debug("panthor-proxy: GROUP_CREATE native prio=%u cores=%u/%u/%u q0=%u/%u/%u native=%d\n",
+		req->priority, req->max_compute_cores, req->max_fragment_cores,
+		req->max_tiler_cores, req->queues[0].priority,
+		req->queues[0].ringbuf_size, req->queue_count, native_handle);
+	if (native_handle < 0) {
+		ret = native_handle;
 		goto err_unlock;
-	for (u32 i = 0; i < req->queue_count; i++) {
-		validate.args[3] = i + 1;
-		validate.args[4] = ((u64)req->queues[i].priority << 32) |
-				   req->queues[i].ringbuf_size;
-		ret = realm_gpu_private_call_checked(&validate);
-		if (ret)
-			goto err_unlock;
 	}
-	/* No native allocation, CPU mapping or hardware queue publication.
-	 * The Client owns the RMM reservation and its typed destruction.
-	 */
-	group->private_group = req->private_group;
+	/* panthor_vmshm_group_create() returns 0; the native handle is in
+	 * native_args.group_handle. */
+	group->private_group = native_args.group_handle;
 
 	ret = xa_alloc(&session->groups, &client_group_handle, group,
 		       XA_LIMIT(1, PANTHOR_PROXY_MAX_GROUPS_PER_SESSION),
@@ -897,9 +859,8 @@ static int panthor_proxy_session_group_create(
 	group->queue_count = req->queue_count;
 
 	rsp->client_group_handle = client_group_handle;
-	rsp->proxy_group_handle = 0;
+	rsp->proxy_group_handle = (u32)native_args.group_handle;
 	rsp->proxy_vm_id = vm->proxy_vm_id;
-	panthor_proxy_irq_kick();
 	mutex_unlock(&session->lock);
 	return 0;
 
@@ -928,6 +889,9 @@ panthor_proxy_session_group_destroy(struct panthor_proxy_session *session,
 	}
 
 	ret = 0;
+	if (group->private_group)
+		ret = panthor_vmshm_group_destroy(session->real_session,
+						  (u32)group->private_group);
 	if (proxy_group_handle)
 		*proxy_group_handle = 0;
 	mutex_unlock(&session->lock);
@@ -950,9 +914,6 @@ panthor_proxy_session_vm_sync(struct panthor_proxy_session *session,
 		.size = req->op.size,
 		.bo_offset = (u64)req->op.bo_page_offset
 			     << PANTHOR_VMSHM_VM_BIND_PAGE_SHIFT
-	};
-	struct realm_gpu_call check = {
-		.operation = REALM_GPU_SERVICE_MAPPING_VERSION
 	};
 	u32 type = op.flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
 	int ret = -EINVAL;
@@ -999,25 +960,13 @@ panthor_proxy_session_vm_sync(struct panthor_proxy_session *session,
 		ret = -ESTALE;
 		goto out;
 	}
-	check.handle = vm->private_context;
-	check.args[0] = proxy_comm_vmshm_channel_rmm_channel(channel);
-	ret = realm_gpu_private_call_checked(&check);
-	if (ret)
-		goto out;
-	if (check.result[0] < req->mapping_version || check.result[1] ||
-	    check.result[2] || check.result[3]) {
-		ret = -ESTALE;
-		goto out;
-	}
+	/* Normal-VM: the real mapping was committed by VM_BIND_GPA; this
+	 * RPC only reconciles the Client's metadata sequence/version. */
 	vm->last_sync = *req;
-	vm->sync_pending = true;
-	ret = panthor_vmshm_vm_bind(session->real_session, vm->proxy_vm_id, &op,
-				    req->mapping_version);
-	if (ret)
-		goto out;
 	vm->sync_pending = false;
 	vm->sync_sequence = req->sequence;
 	vm->mapping_version = req->mapping_version;
+	ret = 0;
 reply:
 	rsp->proxy_vm_id = vm->proxy_vm_id;
 	rsp->sequence = req->sequence;
@@ -1092,20 +1041,6 @@ static int panthor_proxy_send_rsp(struct proxy_comm_vmshm_channel *channel,
 	return ret;
 }
 
-static bool
-panthor_proxy_rmm_task_control_available(const struct realm_gpu_call *gpu)
-{
-	u64 required =
-		REALM_GPU_CAP_TASK_BATCH | REALM_GPU_CAP_TASK_PREPARE |
-		REALM_GPU_CAP_TASK_READY | REALM_GPU_CAP_TASK_START |
-		REALM_GPU_CAP_TASK_QUIESCE | REALM_GPU_CAP_TASK_COMPLETE |
-		REALM_GPU_CAP_TASK_RETURN | REALM_GPU_CAP_TASK_RETIRE |
-		REALM_GPU_CAP_TASK_READY_LAUNCH | REALM_GPU_CAP_IRQ_SECURITY;
-
-	return !gpu->status && gpu->result[0] == REALM_GPU_ABI &&
-	       (gpu->result[1] & required) == required;
-}
-
 static void
 panthor_proxy_handle_open_session(struct proxy_comm_vmshm_channel *channel,
 				  const struct vmshm_comm_rx *rx,
@@ -1113,7 +1048,6 @@ panthor_proxy_handle_open_session(struct proxy_comm_vmshm_channel *channel,
 {
 	const struct panthor_vmshm_open_session_req *req = payload;
 	struct panthor_vmshm_open_session_rsp rsp = { 0 };
-	struct realm_gpu_call gpu = { .operation = REALM_GPU_VERSION };
 	u32 owner_vmid = proxy_comm_vmshm_channel_client_vmid(channel);
 	int ret;
 
@@ -1123,52 +1057,13 @@ panthor_proxy_handle_open_session(struct proxy_comm_vmshm_channel *channel,
 		goto out_send;
 	}
 
-	if (proxy_comm_vmshm_channel_rmm_channel(channel) &&
-	    !realm_gpu_private_call(&gpu) && !gpu.status &&
-	    gpu.result[0] == REALM_GPU_ABI &&
-	    (gpu.result[1] &
-	     (REALM_GPU_CAP_REGISTRATION | REALM_GPU_CAP_PAGE_TABLES |
-	      REALM_GPU_CAP_SERVICE_MAPPING | REALM_GPU_CAP_MAPPING_AUTH |
-	      REALM_GPU_CAP_CONTROL_HANDOFF | REALM_GPU_CAP_PT_INSTALL |
-	      REALM_GPU_CAP_GROUP_MEMORY | REALM_GPU_CAP_GROUP_VALIDATION |
-	      REALM_GPU_CAP_GROUP_RINGS)) ==
-		    (REALM_GPU_CAP_REGISTRATION | REALM_GPU_CAP_PAGE_TABLES |
-		     REALM_GPU_CAP_SERVICE_MAPPING |
-		     REALM_GPU_CAP_MAPPING_AUTH |
-		     REALM_GPU_CAP_CONTROL_HANDOFF | REALM_GPU_CAP_PT_INSTALL |
-		     REALM_GPU_CAP_GROUP_MEMORY |
-		     REALM_GPU_CAP_GROUP_VALIDATION |
-		     REALM_GPU_CAP_GROUP_RINGS))
-		rsp.feature_bits |= PANTHOR_VMSHM_FEATURE_RMM_MEMORY;
-	if ((rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_MEMORY) &&
-	    panthor_proxy_rmm_task_control_available(&gpu))
-		rsp.feature_bits |= PANTHOR_VMSHM_FEATURE_RMM_TASK_CONTROL |
-				    PANTHOR_VMSHM_FEATURE_RMM_TASK_READY_LAUNCH;
-	if ((rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_TASK_READY_LAUNCH) &&
-	    (gpu.result[1] & REALM_GPU_CAP_TASK_DISPATCH))
-		rsp.feature_bits |= PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH;
-	if ((rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH) &&
-	    (gpu.result[1] & REALM_GPU_CAP_TASK_DISPATCH_LIVE))
-		rsp.feature_bits |=
-			PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH_LIVE;
-	if ((rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH) &&
-	    (gpu.result[1] & REALM_GPU_CAP_TASK_OBSERVER))
-		rsp.feature_bits |= PANTHOR_VMSHM_FEATURE_RMM_TASK_OBSERVER;
-	if ((rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_MEMORY) &&
-	    (gpu.result[1] & REALM_GPU_CAP_MAP_TRANSACTION))
-		rsp.feature_bits |= PANTHOR_VMSHM_FEATURE_RMM_DIRECT_MAP;
-	if (!(rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_MEMORY) ||
-	    !(rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_DIRECT_MAP) ||
-	    !(rsp.feature_bits & PANTHOR_VMSHM_FEATURE_RMM_TASK_DISPATCH)) {
-		rsp.ret = -EOPNOTSUPP;
-		goto out_send;
-	}
+	rsp.feature_bits = PANTHOR_VMSHM_FEATURE_NORMAL_VM;
 	ret = panthor_proxy_session_create(channel, owner_vmid,
 					   &rsp.session_id);
 	if (ret)
 		rsp.ret = ret;
 	else
-		pr_info("panthor-proxy: OPEN_SESSION session=%llu owner_vmid=%u\n",
+		pr_debug("panthor-proxy: OPEN_SESSION session=%llu owner_vmid=%u\n",
 			rsp.session_id, owner_vmid);
 
 out_send:
@@ -1201,7 +1096,7 @@ panthor_proxy_handle_close_session(struct proxy_comm_vmshm_channel *channel,
 		rsp.ret = panthor_proxy_session_destroy(req->session_id,
 							owner_vmid);
 	if (!rsp.ret)
-		pr_info("panthor-proxy: CLOSE_SESSION session=%llu\n",
+		pr_debug("panthor-proxy: CLOSE_SESSION session=%llu\n",
 			req->session_id);
 
 	ret = panthor_proxy_send_rsp(channel, rx->seq,
@@ -1240,7 +1135,7 @@ panthor_proxy_handle_dev_query(struct proxy_comm_vmshm_channel *channel,
 
 out_send:
 	if (!rsp.ret)
-		pr_info("panthor-proxy: DEV_QUERY session=%llu type=%u size=%u data=%u\n",
+		pr_debug("panthor-proxy: DEV_QUERY session=%llu type=%u size=%u data=%u\n",
 			req->session_id, req->type, rsp.size, rsp.data_len);
 
 	ret = panthor_proxy_send_rsp(channel, rx->seq,
@@ -1273,7 +1168,7 @@ panthor_proxy_handle_vm_destroy(struct proxy_comm_vmshm_channel *channel,
 						   &rsp.proxy_vm_id);
 	panthor_proxy_session_put(session);
 	if (!rsp.ret)
-		pr_info("panthor-proxy: VM_DESTROY session=%llu client_vm=%u proxy_vm=%u\n",
+		pr_debug("panthor-proxy: VM_DESTROY session=%llu client_vm=%u proxy_vm=%u\n",
 			req->session_id, req->client_vm_id, rsp.proxy_vm_id);
 
 out_send:
@@ -1284,6 +1179,462 @@ out_send:
 		pr_warn_ratelimited(
 			"panthor-proxy: VM_DESTROY response send failed (%d)\n",
 			ret);
+}
+
+/*
+ * Normal-VM Client BO mapping. The Client owns the pages and passes its own
+ * Guest GPA; the Proxy translates them with the KVM client_gpa_to_hpa HVC
+ * (pinning the pages in its pmthor GPU session) and installs real GPU PTEs.
+ * No RMM, no BO_UNCACHED, no shared pool.
+ */
+static u32
+panthor_proxy_expand_extents(const struct vmshm_gpa_extent *descs,
+			     u32 extent_count, u32 start, u32 count,
+			     u64 *out)
+{
+	u64 page = 0;
+	u32 produced = 0;
+	u32 i;
+
+	for (i = 0; i < extent_count && produced < count; i++) {
+		u64 cur = (u64)start + produced;
+		u64 skip;
+		u32 take, j;
+
+		if (cur >= page + descs[i].count) {
+			page += descs[i].count;
+			continue;
+		}
+		skip = cur - page;
+		take = min_t(u64, count - produced, descs[i].count - skip);
+		for (j = 0; j < take; j++)
+			out[produced++] = descs[i].gpa +
+					  ((skip + j) << PAGE_SHIFT);
+		page += descs[i].count;
+	}
+	return produced;
+}
+
+static int
+panthor_proxy_translate_hvc67(u32 client_vmid, const u64 *gpas,
+			      const struct vmshm_gpa_extent *descs,
+			      u32 extent_count, u32 pages, u64 *hpas)
+{
+	u64 *batch;
+	u64 done;
+	int ret;
+
+	batch = (void *)__get_free_page(GFP_KERNEL);
+	if (!batch)
+		return -ENOMEM;
+
+	for (done = 0; done < pages; done += 512U) {
+		u32 n = min_t(u64, 512U, pages - done);
+		u32 i;
+
+		if (descs) {
+			if (panthor_proxy_expand_extents(descs, extent_count,
+							 (u32)done, n, batch) != n) {
+				ret = -EINVAL;
+				goto out;
+			}
+		} else {
+			for (i = 0; i < n; i++)
+				batch[i] = READ_ONCE(gpas[done + i]);
+		}
+		ret = opencca_client_gpa_to_hpa(client_vmid, batch, n);
+		if (ret)
+			goto out;
+		memcpy(hpas + done, batch, n * sizeof(*hpas));
+	}
+	ret = 0;
+out:
+	free_page((unsigned long)batch);
+	return ret;
+}
+
+static int
+panthor_proxy_translate_hvc68(u32 client_vmid,
+			      const struct vmshm_gpa_extent *descs,
+			      u32 extent_count, u32 pages, u64 *hpas)
+{
+	struct vmshm_gpa_extent *out_descs;
+	u64 *batch;
+	u32 done = 0;
+	int ret;
+
+	batch = (void *)__get_free_page(GFP_KERNEL);
+	if (!batch)
+		return -ENOMEM;
+	out_descs = (struct vmshm_gpa_extent *)batch;
+
+	while (done < pages) {
+		u32 want = min_t(u32, VMSHM_GPA_EXTENT_HVC_PAGES,
+				 pages - done);
+		u32 produced = 0, n = 0, i;
+		u64 page_offset = 0;
+
+		for (i = 0; i < extent_count && produced < want; i++) {
+			u32 count = descs[i].count;
+			u64 cur = (u64)done + produced;
+			u64 skip;
+			u32 take;
+
+			if (cur >= page_offset + count) {
+				page_offset += count;
+				continue;
+			}
+			skip = cur - page_offset;
+			take = min_t(u64, want - produced, count - skip);
+			out_descs[n].gpa = descs[i].gpa + (skip << PAGE_SHIFT);
+			out_descs[n].count = take;
+			out_descs[n].reserved = 0;
+			n++;
+			produced += take;
+			page_offset += count;
+			if (n == VMSHM_GPA_EXTENT_HVC_MAX)
+				break;
+		}
+		if (!produced) {
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = opencca_client_gpa_to_hpa_extents(client_vmid, batch,
+							n);
+		if (ret)
+			goto out;
+		memcpy(hpas + done, batch, produced * sizeof(*hpas));
+		done += produced;
+	}
+	ret = 0;
+out:
+	free_page((unsigned long)batch);
+	return ret;
+}
+
+static int
+panthor_proxy_session_vm_bind_gpa(struct panthor_proxy_session *session,
+				  struct proxy_comm_vmshm_channel *channel,
+				  const struct panthor_vmshm_vm_bind_gpa_req *req,
+				  struct panthor_vmshm_vm_bind_gpa_rsp *rsp)
+{
+	struct panthor_proxy_vm *vm;
+	struct panthor_proxy_translation *t;
+	u32 client_vmid = proxy_comm_vmshm_channel_client_vmid(channel);
+	u32 type = req->flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
+	u32 pages = req->size >> PAGE_SHIFT;
+	u64 *hpas = NULL;
+	const u64 *gpas = proxy_comm_vmshm_gpa_list(channel);
+	struct vmshm_gpa_extent *descs = NULL;
+	bool cached = false;
+	int ret = -EINVAL;
+
+	if (session->channel != channel ||
+	    session->session_id != req->session_id || !client_vmid ||
+	    !req->size ||
+	    !IS_ALIGNED(req->va | req->size, SZ_4K) || req->reserved ||
+	    req->size > (u64)U32_MAX << PAGE_SHIFT)
+		return -EINVAL;
+
+	mutex_lock(&session->lock);
+	vm = xa_load(&session->vms, req->client_vm_id);
+	if (session->closing || !vm || req->va >= vm->user_va_range ||
+	    req->size > vm->user_va_range - req->va)
+		goto out_unlock;
+
+	if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
+		ret = panthor_vmshm_vm_unmap_gpa(session->real_session,
+						 vm->proxy_vm_id, req->va,
+						 req->size);
+		goto out_unlock;
+	}
+	if (type != DRM_PANTHOR_VM_BIND_OP_TYPE_MAP)
+		goto out_unlock;
+	if (!gpas || req->extent_count > VMSHM_GPA_EXTENT_MAX ||
+	    (!req->extent_count &&
+	     pages > VMSHM_GPA_LIST_BYTES / sizeof(u64)))
+		goto out_unlock;
+
+	if (req->extent_count) {
+		u64 total = 0;
+		u32 i;
+
+		descs = kmalloc_array(req->extent_count, sizeof(*descs),
+				      GFP_KERNEL);
+		if (!descs) {
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
+		memcpy(descs, gpas, req->extent_count * sizeof(*descs));
+		for (i = 0; i < req->extent_count; i++) {
+			if (!descs[i].count || descs[i].reserved ||
+			    descs[i].gpa & ~PAGE_MASK ||
+			    descs[i].gpa > U64_MAX -
+			    (((u64)descs[i].count - 1) << PAGE_SHIFT) ||
+			    descs[i].count > pages - total) {
+				ret = -EINVAL;
+				goto out_free;
+			}
+			total += descs[i].count;
+		}
+		if (total != pages) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+	}
+
+	if (req->allocation_id) {
+		list_for_each_entry(t, &session->translations, link) {
+			if (t->allocation_id == req->allocation_id &&
+			    t->client_vm_id == req->client_vm_id &&
+			    t->offset == req->allocation_offset &&
+			    t->bytes == req->size) {
+				list_move_tail(&t->link,
+					       &session->translations);
+				cached = true;
+				if (panthor_proxy_rpc_stats_is_enabled())
+					session->translation_hits++;
+				break;
+			}
+		}
+	}
+	if (!cached && panthor_proxy_rpc_stats_is_enabled())
+			session->translation_misses++;
+
+	if (!cached) {
+		hpas = kvcalloc(pages, sizeof(*hpas), GFP_KERNEL);
+		if (!hpas) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		if (descs)
+			ret = panthor_proxy_translate_hvc68(client_vmid, descs,
+							    req->extent_count,
+							    pages, hpas);
+		else
+			ret = -EOPNOTSUPP;
+		if (ret == -EOPNOTSUPP ||
+		    ret == SMCCC_RET_NOT_SUPPORTED)
+			ret = panthor_proxy_translate_hvc67(client_vmid, gpas,
+							    descs,
+							    req->extent_count,
+							    pages, hpas);
+		if (ret) {
+			pr_err("panthor-proxy: GPA translation failed vmid=%u pages=%u extents=%u ret=%d\n",
+			       client_vmid, pages, req->extent_count, ret);
+			goto out_free;
+		}
+	}
+
+	ret = panthor_vmshm_vm_bind_gpa(session->real_session, vm->proxy_vm_id,
+					req->va, cached ? t->hpas : hpas,
+					pages, req->flags,
+					req->mapping_version);
+	if (ret)
+		pr_err("panthor-proxy: vm_bind_gpa failed ret=%d\n", ret);
+	if (!ret && !cached && req->size >= SZ_1M && req->allocation_id &&
+	    pages <= PANTHOR_PROXY_TRANSLATION_MAX_PAGES) {
+		while (session->translation_slots >=
+			       PANTHOR_PROXY_TRANSLATION_MAX_SLOTS ||
+		       session->translation_pages >
+			       PANTHOR_PROXY_TRANSLATION_MAX_PAGES - pages)
+			panthor_proxy_translation_evict_lru_locked(session);
+		t = kzalloc(sizeof(*t), GFP_KERNEL);
+		if (t) {
+			t->allocation_id = req->allocation_id;
+			t->offset = req->allocation_offset;
+			t->bytes = req->size;
+			t->client_vm_id = req->client_vm_id;
+			t->hpas = hpas;
+			list_add_tail(&t->link, &session->translations);
+			session->translation_slots++;
+			session->translation_pages += pages;
+			hpas = NULL;
+		}
+	}
+out_free:
+	kvfree(hpas);
+	kfree(descs);
+out_unlock:
+	rsp->proxy_vm_id = vm ? vm->proxy_vm_id : 0;
+	rsp->sequence = req->sequence;
+	rsp->mapping_version = req->mapping_version;
+	mutex_unlock(&session->lock);
+	return ret;
+}
+
+static void
+panthor_proxy_handle_vm_bind_gpa(struct proxy_comm_vmshm_channel *channel,
+				 const struct vmshm_comm_rx *rx,
+				 const void *payload)
+{
+	struct panthor_vmshm_vm_bind_gpa_req req;
+	struct panthor_vmshm_vm_bind_gpa_rsp rsp = { 0 };
+	struct panthor_proxy_session *session;
+
+	memcpy(&req, payload, sizeof(req));
+	session = panthor_proxy_session_lookup(
+		req.session_id, proxy_comm_vmshm_channel_client_vmid(channel));
+	if (!session) {
+		rsp.ret = -ENOENT;
+	} else {
+		rsp.ret = panthor_proxy_session_vm_bind_gpa(session, channel,
+							    &req, &rsp);
+		panthor_proxy_session_put(session);
+	}
+	panthor_proxy_send_rsp(channel, rx->seq,
+			       PANTHOR_VMSHM_MSG_VM_BIND_GPA_RSP,
+			       rsp.ret, &rsp, sizeof(rsp));
+}
+
+/* Completion cookie publication: the native dma_fence callback runs in
+ * atomic context, so it only writes the shared completion page. The Client
+ * polls the page from its own task worker. */
+struct opencca_completion {
+	struct dma_fence_cb cb;
+	struct work_struct work;
+	struct proxy_comm_vmshm_channel *channel;
+	struct panthor_vmshm_completion_page *page;
+	u64 cookie;
+};
+
+static void opencca_completion_work(struct work_struct *work)
+{
+	struct opencca_completion *done =
+		container_of(work, struct opencca_completion, work);
+
+	/* Wake the Client's waiters: the fence callback runs in atomic
+	 * context, so the xshm doorbell (which may sleep) is deferred here. */
+	if (done->channel)
+		proxy_comm_vmshm_notify(done->channel, 0, 0);
+	proxy_comm_vmshm_channel_put(done->channel);
+	kfree(done);
+}
+
+static DEFINE_SPINLOCK(opencca_completion_lock);
+
+static void opencca_completion_done(struct dma_fence *fence,
+				    struct dma_fence_cb *cb)
+{
+	struct opencca_completion *done =
+		container_of(cb, struct opencca_completion, cb);
+	struct panthor_vmshm_completion_page *page = done->page;
+	unsigned long flags;
+
+	if (page) {
+		u64 prod;
+		struct panthor_vmshm_completion_slot *slot;
+
+		spin_lock_irqsave(&opencca_completion_lock, flags);
+		prod = page->producer;
+		slot = &page->slots[prod % ARRAY_SIZE(page->slots)];
+		/* Signal callbacks already hold fence->lock. */
+		WRITE_ONCE(slot->status, READ_ONCE(fence->error) ?: 1);
+		smp_store_release(&slot->cookie, done->cookie);
+		smp_store_release(&page->producer, prod + 1);
+		spin_unlock_irqrestore(&opencca_completion_lock, flags);
+	}
+	schedule_work(&done->work);
+}
+
+static int
+panthor_proxy_session_group_submit(struct panthor_proxy_session *session,
+				   struct proxy_comm_vmshm_channel *channel,
+				   const struct panthor_vmshm_group_submit_req *req,
+				   struct panthor_vmshm_group_submit_rsp *rsp)
+{
+	struct panthor_proxy_group *group;
+	struct drm_panthor_queue_submit jobs[PANTHOR_VMSHM_MAX_GROUP_SUBMITS] = { 0 };
+	struct drm_panthor_sync_op syncs[PANTHOR_VMSHM_MAX_GROUP_SUBMIT_SYNCS] = { 0 };
+	u32 sync_starts[PANTHOR_VMSHM_MAX_GROUP_SUBMITS] = { 0 };
+	u32 sync_counts[PANTHOR_VMSHM_MAX_GROUP_SUBMITS] = { 0 };
+	struct opencca_completion *done;
+	struct dma_fence *fence = NULL;
+	u32 proxy_group_handle = 0;
+	u32 i;
+	int ret;
+
+	if (session->channel != channel ||
+	    session->session_id != req->session_id ||
+	    !req->job_count || req->job_count > PANTHOR_VMSHM_MAX_GROUP_SUBMITS ||
+	    req->sync_count > PANTHOR_VMSHM_MAX_GROUP_SUBMIT_SYNCS)
+		return -EINVAL;
+	pr_debug("panthor-proxy: GROUP_SUBMIT session=%llu group=%u jobs=%u syncs=%u cookie=%u\n",
+		req->session_id, req->client_group_handle, req->job_count,
+		req->sync_count, req->pad);
+
+	mutex_lock(&session->lock);
+	group = xa_load(&session->groups, req->client_group_handle);
+	if (!group || !group->private_group) {
+		mutex_unlock(&session->lock);
+		return -EINVAL;
+	}
+	proxy_group_handle = (u32)group->private_group;
+	mutex_unlock(&session->lock);
+
+	for (i = 0; i < req->job_count; i++) {
+		jobs[i].queue_index = req->jobs[i].queue_index;
+		jobs[i].stream_size = req->jobs[i].stream_size;
+		jobs[i].stream_addr = req->jobs[i].stream_addr;
+		jobs[i].latest_flush = req->jobs[i].latest_flush;
+	}
+	/* Client sync objects stay local in the normal-VM design; the private
+	 * submit path sends no sync ops. */
+	if (req->sync_count)
+		return -EOPNOTSUPP;
+
+	done = kzalloc(sizeof(*done), GFP_KERNEL);
+	if (!done)
+		return -ENOMEM;
+	if (!proxy_comm_vmshm_channel_get(channel)) {
+		kfree(done);
+		return -ENODEV;
+	}
+	INIT_WORK(&done->work, opencca_completion_work);
+	done->channel = channel;
+	done->page = proxy_comm_vmshm_completion_page(channel);
+	done->cookie = req->pad;
+	ret = panthor_vmshm_group_submit(session->real_session, proxy_group_handle,
+					 jobs, syncs, sync_starts, sync_counts,
+					 req->job_count, &fence);
+	if (ret) {
+		proxy_comm_vmshm_channel_put(channel);
+		kfree(done);
+		return ret;
+	}
+	if (dma_fence_add_callback(fence, &done->cb, opencca_completion_done))
+		opencca_completion_done(fence, &done->cb);
+	dma_fence_put(fence);
+
+	rsp->proxy_group_handle = proxy_group_handle;
+	rsp->job_count = req->job_count;
+	rsp->sync_count = 0;
+	return 0;
+
+}
+
+static void
+panthor_proxy_handle_group_submit(struct proxy_comm_vmshm_channel *channel,
+				  const struct vmshm_comm_rx *rx,
+				  const void *payload)
+{
+	struct panthor_vmshm_group_submit_req req;
+	struct panthor_vmshm_group_submit_rsp rsp = { 0 };
+	struct panthor_proxy_session *session;
+
+	memcpy(&req, payload, sizeof(req));
+	session = panthor_proxy_session_lookup(
+		req.session_id, proxy_comm_vmshm_channel_client_vmid(channel));
+	if (!session) {
+		rsp.ret = -ENOENT;
+	} else {
+		rsp.ret = panthor_proxy_session_group_submit(session, channel,
+							      &req, &rsp);
+		panthor_proxy_session_put(session);
+	}
+	panthor_proxy_send_rsp(channel, rx->seq,
+			       PANTHOR_VMSHM_MSG_GROUP_SUBMIT_RSP,
+			       rsp.ret, &rsp, sizeof(rsp));
 }
 
 static void
@@ -1336,7 +1687,7 @@ panthor_proxy_handle_vm_get_state(struct proxy_comm_vmshm_channel *channel,
 	if (ret)
 		rsp.ret = ret;
 
-	pr_info("panthor-proxy: VM_GET_STATE session=%llu client_vm=%u proxy_vm=%u state=%u ret=%d\n",
+	pr_debug("panthor-proxy: VM_GET_STATE session=%llu client_vm=%u proxy_vm=%u state=%u ret=%d\n",
 		req->session_id, req->client_vm_id, rsp.proxy_vm_id, rsp.state,
 		rsp.ret);
 
@@ -1441,11 +1792,11 @@ panthor_proxy_handle_bo_destroy(struct proxy_comm_vmshm_channel *channel,
 		session, req->client_bo_handle, &rsp.proxy_bo_handle);
 	panthor_proxy_session_put(session);
 	if (!rsp.ret)
-		pr_info("panthor-proxy: BO_DESTROY session=%llu client_bo=%u proxy_bo=%u\n",
+		pr_debug("panthor-proxy: BO_DESTROY session=%llu client_bo=%u proxy_bo=%u\n",
 			req->session_id, req->client_bo_handle,
 			rsp.proxy_bo_handle);
 	else
-		pr_info("panthor-proxy: BO_DESTROY session=%llu client_bo=%u ret=%d\n",
+		pr_debug("panthor-proxy: BO_DESTROY session=%llu client_bo=%u ret=%d\n",
 			req->session_id, req->client_bo_handle, rsp.ret);
 
 out_send:
@@ -1480,7 +1831,7 @@ panthor_proxy_handle_group_create(struct proxy_comm_vmshm_channel *channel,
 	if (ret)
 		rsp.ret = ret;
 
-	pr_info("panthor-proxy: GROUP_CREATE session=%llu client_group=%u proxy_group=%u client_vm=%u proxy_vm=%u queues=%u ret=%d\n",
+	pr_debug("panthor-proxy: GROUP_CREATE session=%llu client_group=%u proxy_group=%u client_vm=%u proxy_vm=%u queues=%u ret=%d\n",
 		req->session_id, rsp.client_group_handle,
 		rsp.proxy_group_handle, req->client_vm_id, rsp.proxy_vm_id,
 		req->queue_count, rsp.ret);
@@ -1520,7 +1871,7 @@ panthor_proxy_handle_group_destroy(struct proxy_comm_vmshm_channel *channel,
 	rsp.ret = panthor_proxy_session_group_destroy(
 		session, req->client_group_handle, &rsp.proxy_group_handle);
 	panthor_proxy_session_put(session);
-	pr_info("panthor-proxy: GROUP_DESTROY session=%llu client_group=%u proxy_group=%u ret=%d\n",
+	pr_debug("panthor-proxy: GROUP_DESTROY session=%llu client_group=%u proxy_group=%u ret=%d\n",
 		req->session_id, req->client_group_handle,
 		rsp.proxy_group_handle, rsp.ret);
 
@@ -1679,7 +2030,48 @@ panthor_proxy_handle_rmm_task(struct proxy_comm_vmshm_channel *channel,
 			"panthor-proxy: RMM_TASK response lost; no retry or completion assertion\n");
 }
 
+static void panthor_proxy_handle_native_heap(struct proxy_comm_vmshm_channel *channel,
+					    const struct vmshm_comm_rx *rx,
+					    const void *payload)
+{
+	const struct panthor_vmshm_native_heap_req *req = payload;
+	struct panthor_vmshm_native_heap_rsp rsp = { .args = req->args };
+	struct panthor_proxy_session *session;
+	struct panthor_proxy_vm *vm;
+
+	session = panthor_proxy_session_lookup(req->session_id,
+			proxy_comm_vmshm_channel_client_vmid(channel));
+	if (!session) {
+		rsp.ret = -ENOENT;
+		goto reply;
+	}
+	mutex_lock(&session->lock);
+	if (!req->destroy) {
+		vm = xa_load(&session->vms, req->args.vm_id);
+		if (!vm) {
+			rsp.ret = -ENOENT;
+			goto unlock;
+		}
+		rsp.args.vm_id = vm->proxy_vm_id;
+	}
+	rsp.ret = panthor_vmshm_native_heap(session->real_session, &rsp.args,
+					 req->destroy ? req->handle : 0);
+unlock:
+	mutex_unlock(&session->lock);
+	panthor_proxy_session_put(session);
+reply:
+	panthor_proxy_send_rsp(channel, rx->seq, PANTHOR_VMSHM_MSG_NATIVE_HEAP_RSP,
+			      rsp.ret, &rsp, sizeof(rsp));
+}
+
 static const struct panthor_proxy_msg_handler panthor_proxy_handlers[] = {
+	{
+		.req_type = PANTHOR_VMSHM_MSG_NATIVE_HEAP_REQ,
+		.rsp_type = PANTHOR_VMSHM_MSG_NATIVE_HEAP_RSP,
+		.req_size = sizeof(struct panthor_vmshm_native_heap_req),
+		.name = "NATIVE_HEAP",
+		.handler = panthor_proxy_handle_native_heap,
+	},
 	{
 		.req_type = PANTHOR_VMSHM_MSG_OPEN_SESSION_REQ,
 		.rsp_type = PANTHOR_VMSHM_MSG_OPEN_SESSION_RSP,
@@ -1714,6 +2106,20 @@ static const struct panthor_proxy_msg_handler panthor_proxy_handlers[] = {
 		.rsp_type = PANTHOR_VMSHM_MSG_VM_SYNC_RSP,
 		.name = "VM_SYNC",
 		.handler = panthor_proxy_handle_vm_sync,
+	},
+	{
+		.req_type = PANTHOR_VMSHM_MSG_VM_BIND_GPA_REQ,
+		.rsp_type = PANTHOR_VMSHM_MSG_VM_BIND_GPA_RSP,
+		.req_size = sizeof(struct panthor_vmshm_vm_bind_gpa_req),
+		.name = "VM_BIND_GPA",
+		.handler = panthor_proxy_handle_vm_bind_gpa,
+	},
+	{
+		.req_type = PANTHOR_VMSHM_MSG_GROUP_SUBMIT_REQ,
+		.rsp_type = PANTHOR_VMSHM_MSG_GROUP_SUBMIT_RSP,
+		.req_size = sizeof(struct panthor_vmshm_group_submit_req),
+		.name = "GROUP_SUBMIT",
+		.handler = panthor_proxy_handle_group_submit,
 	},
 	{
 		.req_type = PANTHOR_VMSHM_MSG_VM_GET_STATE_REQ,
@@ -1794,10 +2200,10 @@ static void panthor_proxy_rpc_stats_dump_snapshot(
 	if (!stats)
 		return;
 
-	pr_info("panthor-proxy: [MZH][PANTHOR_PROXY_RPC_STATS_SUMMARY] bad_rx=%llu unknown_type=%llu bad_len=%llu\n",
+	pr_notice("panthor-proxy: [MZH][PANTHOR_PROXY_RPC_STATS_SUMMARY] bad_rx=%llu unknown_type=%llu bad_len=%llu\n",
 		stats->bad_rx, stats->unknown_type, stats->bad_len);
 	if (stats->response_calls)
-		pr_info("panthor-proxy: [MZH][PANTHOR_PROXY_RESPONSE_STATS] calls=%llu errors=%llu total_ns=%llu avg_ns=%llu max_ns=%llu\n",
+		pr_notice("panthor-proxy: [MZH][PANTHOR_PROXY_RESPONSE_STATS] calls=%llu errors=%llu total_ns=%llu avg_ns=%llu max_ns=%llu\n",
 			stats->response_calls, stats->response_errors,
 			stats->response_ns,
 			div64_u64(stats->response_ns, stats->response_calls),
@@ -1813,7 +2219,7 @@ static void panthor_proxy_rpc_stats_dump_snapshot(
 			continue;
 
 		avg_ns = div64_u64(stat->total_ns, stat->calls);
-		pr_info("panthor-proxy: [MZH][PANTHOR_PROXY_RPC_STATS] op=%s type=0x%x calls=%llu total_ns=%llu avg_ns=%llu max_ns=%llu\n",
+		pr_notice("panthor-proxy: [MZH][PANTHOR_PROXY_RPC_STATS] op=%s type=0x%x calls=%llu total_ns=%llu avg_ns=%llu max_ns=%llu\n",
 			panthor_proxy_handlers[i].name,
 			panthor_proxy_handlers[i].req_type, stat->calls,
 			stat->total_ns, avg_ns, stat->max_ns);
@@ -1895,7 +2301,6 @@ MODULE_PARM_DESC(rpc_stats,
 static int __init panthor_proxy_init(void)
 {
 	int ret, i;
-	WRITE_ONCE(panthor_proxy_irq_stopping, false);
 
 	for (i = 0; i < ARRAY_SIZE(panthor_proxy_handlers); i++) {
 		ret = proxy_comm_vmshm_register_handler(
@@ -1909,12 +2314,10 @@ static int __init panthor_proxy_init(void)
 		}
 	}
 
-	pr_info("panthor-proxy: vmshm handler registered\n");
+	pr_debug("panthor-proxy: vmshm handler registered\n");
 	return 0;
 
 err_unregister_handlers:
-	WRITE_ONCE(panthor_proxy_irq_stopping, true);
-	cancel_delayed_work_sync(&panthor_proxy_irq_worker);
 	while (--i >= 0)
 		proxy_comm_vmshm_unregister_handler(
 			panthor_proxy_handlers[i].req_type,
@@ -1926,8 +2329,6 @@ err_unregister_handlers:
 static void __exit panthor_proxy_exit(void)
 {
 	int i;
-	WRITE_ONCE(panthor_proxy_irq_stopping, true);
-	cancel_delayed_work_sync(&panthor_proxy_irq_worker);
 
 	for (i = ARRAY_SIZE(panthor_proxy_handlers) - 1; i >= 0; i--)
 		proxy_comm_vmshm_unregister_handler(

@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/refcount.h>
 #include <linux/realm_xshm.h>
+#include <linux/opencca_hvc.h>
 #include <asm/rsi.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -1036,12 +1037,27 @@ client_comm_vmshm_prepare_response_wait(struct client_comm_vmshm_dev *d,
 	}
 }
 
+static ATOMIC_NOTIFIER_HEAD(client_comm_rx_notifiers);
+
+int client_comm_vmshm_register_rx(struct notifier_block *notifier)
+{
+	return atomic_notifier_chain_register(&client_comm_rx_notifiers, notifier);
+}
+EXPORT_SYMBOL_GPL(client_comm_vmshm_register_rx);
+
+int client_comm_vmshm_unregister_rx(struct notifier_block *notifier)
+{
+	return atomic_notifier_chain_unregister(&client_comm_rx_notifiers, notifier);
+}
+EXPORT_SYMBOL_GPL(client_comm_vmshm_unregister_rx);
+
 static void client_comm_vmshm_receive(void *data)
 {
 	struct client_comm_vmshm_dev *d = data;
 
 	atomic64_set(&d->irq_last_ns, ktime_get_ns());
 	schedule_work(&d->rx_work);
+	atomic_notifier_call_chain(&client_comm_rx_notifiers, 0, NULL);
 }
 
 /* This local policy does not alter wire flags, identity or response parsing.
@@ -1464,6 +1480,27 @@ static int client_comm_vmshm_perf_selftest_run(void)
 }
 #endif
 
+/* The last page of the shared window holds the Proxy's completion cookies. */
+void *client_comm_vmshm_completion_page(void)
+{
+	if (!client_comm_vmshm_dev.base ||
+	    client_comm_vmshm_dev.size < 2 * PAGE_SIZE)
+		return NULL;
+	return (void *)((u8 *)client_comm_vmshm_dev.base +
+			client_comm_vmshm_dev.size - PAGE_SIZE);
+}
+EXPORT_SYMBOL_GPL(client_comm_vmshm_completion_page);
+
+u64 *client_comm_vmshm_gpa_list(void)
+{
+	struct client_comm_vmshm_dev *d = &client_comm_vmshm_dev;
+
+	if (!d->base || d->size <= VMSHM_GPA_LIST_BYTES + PAGE_SIZE)
+		return NULL;
+	return d->base + d->size - PAGE_SIZE - VMSHM_GPA_LIST_BYTES;
+}
+EXPORT_SYMBOL_GPL(client_comm_vmshm_gpa_list);
+
 static int client_comm_vmshm_notify_init(struct platform_device *pdev,
 					 struct client_comm_vmshm_dev *d)
 {
@@ -1515,9 +1552,8 @@ static int client_comm_vmshm_probe(struct platform_device *pdev)
 
 	if (client_comm_vmshm_dev.base)
 		return -EBUSY;
-	/* Realm mappings must come from the kernel's authenticated RMM grant,
-	 * never from Host-supplied memslots/device-tree identifiers. */
-	if (!is_realm_world() || !realm || !realm->client_vmid ||
+	/* Normal-VM sharing is enabled by the KVM HVC transport. */
+	if (!opencca_normal_vm() || !realm || !realm->client_vmid ||
 	    !realm->channel || !realm->notify || !realm->subscribe ||
 	    !realm->unsubscribe || !realm->arm)
 		return -EPERM;

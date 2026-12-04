@@ -4173,6 +4173,14 @@ struct panthor_vm *panthor_job_vm(struct drm_sched_job *sched_job)
 	return job->group->vm;
 }
 
+struct dma_fence *panthor_job_done_fence(struct drm_sched_job *sched_job)
+{
+	struct panthor_job *job = container_of(sched_job, struct panthor_job, base);
+
+	return job->done_fence;
+}
+EXPORT_SYMBOL_GPL(panthor_job_done_fence);
+
 struct drm_sched_job *
 panthor_job_create(struct panthor_file *pfile,
 		   u16 group_handle,

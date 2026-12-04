@@ -227,6 +227,12 @@ struct io_pgtable_ops *alloc_io_pgtable_ops(enum io_pgtable_fmt fmt,
  */
 void free_io_pgtable_ops(struct io_pgtable_ops *ops);
 
+/* Caller serializes updates to this Panthor page table. Leaf backing is
+ * already pinned and translated by KVM; table pages still use local GPAs. */
+int io_pgtable_panthor_map_hpas(struct io_pgtable_ops *ops, unsigned long iova,
+			      const phys_addr_t *hpas, size_t pages,
+			      int prot, gfp_t gfp, size_t *mapped);
+
 /*
  * Internal structures for page table allocator implementations.
  */

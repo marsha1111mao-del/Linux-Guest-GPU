@@ -4,6 +4,7 @@
 
 #include <linux/errno.h>
 #include <linux/kconfig.h>
+#include <linux/notifier.h>
 #include <linux/types.h>
 
 /*
@@ -14,6 +15,19 @@
  */
 struct proxy_comm_vmshm_channel;
 struct device;
+
+/* Mapping descriptors, separate from BO storage and completion cookies. */
+#define VMSHM_GPA_LIST_BYTES (1024U * 1024U)
+#define VMSHM_GPA_EXTENT_MAX 65536U
+#define VMSHM_GPA_EXTENT_HVC_MAX 256U
+#define VMSHM_GPA_EXTENT_HVC_PAGES 512U
+
+/* One page holds the complete extent descriptor list for HVC68. */
+struct vmshm_gpa_extent {
+	__u64 gpa;
+	__u32 count;
+	__u32 reserved;
+};
 
 struct vmshm_comm_tx {
 	u32 type;
@@ -64,8 +78,12 @@ void proxy_comm_vmshm_channel_put(struct proxy_comm_vmshm_channel *channel);
 int proxy_comm_vmshm_quiesce(struct device *dev);
 u32 proxy_comm_vmshm_channel_client_vmid(
 	struct proxy_comm_vmshm_channel *channel);
+void *proxy_comm_vmshm_completion_page(struct proxy_comm_vmshm_channel *channel);
+const u64 *proxy_comm_vmshm_gpa_list(struct proxy_comm_vmshm_channel *channel);
 u64 proxy_comm_vmshm_channel_rmm_channel(
 	struct proxy_comm_vmshm_channel *channel);
+void proxy_comm_vmshm_notify(struct proxy_comm_vmshm_channel *channel,
+			      u32 type, u64 seq);
 int proxy_comm_vmshm_send_to_channel(struct proxy_comm_vmshm_channel *channel,
 				     const struct vmshm_comm_tx *tx);
 int proxy_comm_vmshm_register_handler(u32 type,
@@ -125,6 +143,10 @@ void client_comm_vmshm_put(void);
 int client_comm_vmshm_quiesce(struct device *dev);
 u32 client_comm_vmshm_client_vmid(void);
 u64 client_comm_vmshm_rmm_channel(void);
+void *client_comm_vmshm_completion_page(void);
+u64 *client_comm_vmshm_gpa_list(void);
+int client_comm_vmshm_register_rx(struct notifier_block *notifier);
+int client_comm_vmshm_unregister_rx(struct notifier_block *notifier);
 int client_comm_vmshm_call(u32 req_type, u32 req_flags, const void *req_payload,
 			   u32 req_len, u32 rsp_type, void *rsp_payload,
 			   u32 rsp_payload_capacity,
@@ -133,6 +155,10 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags, const void *req_payload,
 static inline bool client_comm_vmshm_get(void)
 {
 	return false;
+}
+static inline u64 *client_comm_vmshm_gpa_list(void)
+{
+	return NULL;
 }
 static inline void client_comm_vmshm_put(void)
 {

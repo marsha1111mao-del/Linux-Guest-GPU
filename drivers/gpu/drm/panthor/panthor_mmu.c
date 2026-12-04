@@ -1022,6 +1022,101 @@ static int panthor_vm_unmap_pages(struct panthor_vm *vm, u64 iova, u64 size)
 	return panthor_vm_flush_range(vm, iova, size);
 }
 
+static int panthor_vm_map_paddr_range(struct panthor_vm *vm, u64 start_iova,
+				      u64 *cur_iova, phys_addr_t paddr,
+				      int prot, size_t len);
+
+/*
+ * Normal-VM Client BO mapping: the Proxy maps raw HPAs obtained from the
+ * host client_gpa_to_hpa HVC. There is no GEM/sg_table backing and no RMM,
+ * so this path never takes the private_context metadata shortcut.
+ */
+int panthor_vm_map_client_paddr(struct panthor_vm *vm, u64 iova,
+				const u64 *hpas, u32 pages, u32 prot)
+{
+	struct panthor_vm_op_ctx op_ctx = {};
+	u64 size = (u64)pages * PAGE_SIZE;
+	u64 cur = iova;
+	u32 pt_count;
+	u32 i;
+	int ret;
+
+	if (!hpas || !pages || (iova & ~PAGE_MASK))
+		return -EINVAL;
+
+	/* L1, L2 and L3 page tables for the range (over-provisioned). */
+	pt_count =
+		((ALIGN(iova + size, 1ull << 39) - ALIGN_DOWN(iova, 1ull << 39)) >> 39) +
+		((ALIGN(iova + size, 1ull << 30) - ALIGN_DOWN(iova, 1ull << 30)) >> 30) +
+		((ALIGN(iova + size, 1ull << 21) - ALIGN_DOWN(iova, 1ull << 21)) >> 21);
+	op_ctx.rsvd_page_tables.pages =
+		kcalloc(pt_count, sizeof(void *), GFP_KERNEL);
+	if (!op_ctx.rsvd_page_tables.pages)
+		return -ENOMEM;
+	ret = kmem_cache_alloc_bulk(pt_cache, GFP_KERNEL, pt_count,
+				    op_ctx.rsvd_page_tables.pages);
+	op_ctx.rsvd_page_tables.count = ret;
+	if (ret != pt_count) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	vm->op_ctx = &op_ctx;
+	{
+		size_t mapped = 0;
+
+		ret = io_pgtable_panthor_map_hpas(vm->pgtbl_ops, cur, hpas, pages,
+						  prot, GFP_KERNEL, &mapped);
+		cur += mapped;
+		if (ret) {
+			if (cur != iova)
+				panthor_vm_unmap_pages(vm, iova, cur - iova);
+		}
+	}
+	if (!ret)
+		ret = panthor_vm_flush_range(vm, iova, size);
+	vm->op_ctx = NULL;
+
+out_free:
+	for (i = op_ctx.rsvd_page_tables.ptr;
+	     i < op_ctx.rsvd_page_tables.count; i++)
+		kmem_cache_free(pt_cache, op_ctx.rsvd_page_tables.pages[i]);
+	kfree(op_ctx.rsvd_page_tables.pages);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(panthor_vm_map_client_paddr);
+
+int panthor_vm_unmap_client_range(struct panthor_vm *vm, u64 iova, u64 size)
+{
+	struct io_pgtable_ops *ops = vm->pgtbl_ops;
+	u64 offset = 0;
+
+	if (!IS_ALIGNED(iova | size, SZ_4K))
+		return -EINVAL;
+	if (!ops)
+		return -EACCES;
+
+	/* Deliberately not panthor_vm_unmap_pages(): the 1170 private-VM
+	 * shortcut assumes RMM still owns the PTEs. Normal-VM Client mappings
+	 * are real native PTEs and must be removed here.
+	 */
+	while (offset < size) {
+		size_t pgcount, unmapped_sz;
+		size_t pgsize = get_pgsize(iova + offset, size - offset, &pgcount);
+
+		unmapped_sz = ops->unmap_pages(ops, iova + offset, pgsize,
+					       pgcount, NULL);
+		if (unmapped_sz != pgsize * pgcount) {
+			panthor_vm_flush_range(vm, iova, offset + unmapped_sz);
+			return -EINVAL;
+		}
+		offset += unmapped_sz;
+	}
+
+	return panthor_vm_flush_range(vm, iova, size);
+}
+EXPORT_SYMBOL_GPL(panthor_vm_unmap_client_range);
+
 static int panthor_vm_map_pages(struct panthor_vm *vm, u64 iova, int prot,
 				struct sg_table *sgt, u64 offset, u64 size)
 {

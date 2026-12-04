@@ -436,6 +436,16 @@ config REALM_XSHM
 	  A privileged bring-up interface also allocates Client-private GPU BOs
 	  and requests RMM-owned page tables; actual GPU activation requires a
 	  separately implemented trusted device backend.
+
+config OPENCCA_NORMAL_VM
+	bool "OpenCCA normal-VM KVM sharing transport"
+	depends on REALM_XSHM
+	help
+	  Keep the OpenCCA sharing drivers (xshm transport, Panthor client and
+	  proxy) but route their transport through KVM vendor hypercalls instead
+	  of RMM SMCs. This runs Client and Proxy as ordinary non-Realm KVM VMs
+	  and is the no-security baseline for measuring the cost of the
+	  confidential-sharing architecture.
 	  The device is not registered in ordinary VMs.
 
 endmenu

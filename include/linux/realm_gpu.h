@@ -62,6 +62,9 @@ void realm_gpu_context_put(struct realm_gpu_context *context);
 struct realm_gpu_group *
 realm_gpu_group_create(struct realm_gpu_context *context, u64 channel,
 		       u32 streams);
+void realm_gpu_group_set_proxy_handle(struct realm_gpu_group *group, u32 handle);
+void realm_gpu_context_set_vm_id(struct realm_gpu_context *context, u32 vm_id,
+				 u64 session_id);
 u64 realm_gpu_group_handle(const struct realm_gpu_group *group);
 int realm_gpu_group_local_hint(struct realm_gpu_group *group,
 			       struct realm_gpu_context *context, u64 channel);
