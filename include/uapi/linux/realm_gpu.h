@@ -55,6 +55,7 @@
 #define REALM_GPU_CAP_TASK_OBSERVATION 2199023255552ULL
 #define REALM_GPU_CAP_IRQ_SECURITY 4398046511104ULL
 #define REALM_GPU_CAP_TASK_OBSERVER 8796093022208ULL
+#define REALM_GPU_CAP_MAP_BATCH 17592186044416ULL
 #define REALM_GPU_IRQ_PROGRESS 1U
 #define REALM_GPU_IRQ_FAULT 2U
 #define REALM_GPU_IRQ_COMPLETE 3U
@@ -160,9 +161,10 @@ enum realm_gpu_operation {
 	REALM_GPU_GROUP_IRQ_PEEK,
 	REALM_GPU_GROUP_IRQ_CLAIM,
 	REALM_GPU_TASK_OBSERVER_ARM,
-	REALM_GPU_TASK_OBSERVER_POLL
+	REALM_GPU_TASK_OBSERVER_POLL,
+	REALM_GPU_MAP_BATCH
 };
-#define REALM_GPU_MAX_OPERATION REALM_GPU_TASK_OBSERVER_POLL
+#define REALM_GPU_MAX_OPERATION REALM_GPU_MAP_BATCH
 
 /* BO_IDLE: owner-only read-only query, zero args. SUCCESS=[bytes,0,0,0]
  * proves a fully registered NC BO has no mapping, pending grant/transaction
@@ -182,6 +184,21 @@ enum realm_gpu_operation {
 struct realm_gpu_map_request {
 	__u64 request_id, version;
 	__u64 object, offset, iova, count, prot;
+};
+
+/* One private snapshot, one trusted mapping transaction. GPA extents describe
+ * the same ordered BO range, never HPAs or an alternative source of backing.
+ * count==0 asks RMM to expand its already-registered authoritative page list
+ * (also covers fragmentation too large for one descriptor page). */
+#define REALM_GPU_MAP_BATCH_MAX_EXTENTS 251U
+struct realm_gpu_map_extent {
+	__u64 ipa, count;
+};
+struct realm_gpu_map_batch_request {
+	struct realm_gpu_map_request map;
+	__u64 extent_count;
+	struct realm_gpu_map_extent extents[REALM_GPU_MAP_BATCH_MAX_EXTENTS];
+	__u64 reserved[2];
 };
 
 enum realm_gpu_map_phase {
