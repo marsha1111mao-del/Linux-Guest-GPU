@@ -10,6 +10,9 @@
 #include <linux/kernel.h>
 #include <linux/export.h>
 #include <linux/irq_work.h>
+#include <linux/ktime.h>
+#include <linux/rcupdate.h>
+#include <linux/string.h>
 #include <linux/percpu.h>
 #include <linux/hardirq.h>
 #include <linux/irqflags.h>
@@ -231,6 +234,121 @@ void irq_work_single(void *arg)
 	    !arch_irq_work_has_interrupt())
 		rcuwait_wake_up(&work->irqwait);
 }
+
+/*
+ * The scope is registered on a pinned CPU, but a preempting task or an
+ * interrupt must never inherit it. It does not borrow raised_list/lazy_list.
+ */
+static DEFINE_PER_CPU(struct irq_work_local_batch *, local_completion_batch);
+
+bool irq_work_local_begin(struct irq_work_local_batch *batch, bool enabled,
+			  bool sampled)
+{
+	unsigned long flags;
+
+	memset(batch, 0, sizeof(*batch));
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) || !in_task() || irqs_disabled())
+		return false;
+	migrate_disable();
+	local_irq_save(flags);
+	if (__this_cpu_read(local_completion_batch)) {
+		local_irq_restore(flags);
+		migrate_enable();
+		return false;
+	}
+	init_llist_head(&batch->works);
+	batch->owner = current;
+	batch->cpu = smp_processor_id();
+	batch->enabled = enabled;
+	batch->sampled = sampled;
+	__this_cpu_write(local_completion_batch, batch);
+	local_irq_restore(flags);
+	return true;
+}
+EXPORT_SYMBOL_GPL(irq_work_local_begin);
+
+bool irq_work_queue_local_batch(struct irq_work *work)
+{
+	struct irq_work_local_batch *batch;
+	u64 stamp;
+	bool accepted;
+
+	/*
+	 * Native chain callbacks run under the fence IRQ lock. Other contexts
+	 * cannot safely inspect a per-CPU scope and keep the original API.
+	 */
+	if (!in_task() || !irqs_disabled())
+		return irq_work_queue(work);
+	batch = __this_cpu_read(local_completion_batch);
+	if (!batch || batch->owner != current)
+		return irq_work_queue(work);
+	if (!batch->enabled || (atomic_read(&work->node.a_flags) &
+			       (IRQ_WORK_LAZY | IRQ_WORK_HARD_IRQ))) {
+		stamp = batch->sampled ? ktime_get_ns() : 0UL;
+		accepted = irq_work_queue(work);
+		batch->native_calls++;
+		if (stamp) {
+			batch->native_samples++;
+			batch->native_ns += ktime_get_ns() - stamp;
+		}
+		return accepted;
+	}
+	/*
+	 * Use the same PENDING/BUSY claim and memory-order protocol as the
+	 * original queue. A callback may requeue itself while BUSY.
+	 */
+	if (!irq_work_claim(work)) {
+		batch->coalesced++;
+		return false;
+	}
+	llist_add(&work->node.llist, &batch->works);
+	batch->queued++;
+	return true;
+}
+EXPORT_SYMBOL_GPL(irq_work_queue_local_batch);
+
+void irq_work_local_end(struct irq_work_local_batch *batch)
+{
+	unsigned long flags;
+	struct llist_node *node;
+	unsigned int remaining = IRQ_WORK_LOCAL_BATCH_BUDGET;
+
+	BUG_ON(batch->owner != current || batch->cpu != smp_processor_id() ||
+	       __this_cpu_read(local_completion_batch) != batch);
+	/*
+	 * Native irq_work_single performs all original flag transitions,
+	 * barriers, lockdep annotations, callback and post-callback cleanup.
+	 * Explicit RCU protects chain allocations freed by their callback while
+	 * this task executes with IRQs/preemption disabled rather than an IPI.
+	 */
+	preempt_disable();
+	rcu_read_lock();
+	local_irq_save(flags);
+	while (remaining && (node = llist_del_first(&batch->works))) {
+		struct irq_work *work = llist_entry(node, struct irq_work, node.llist);
+
+		remaining--;
+		irq_work_single(work);
+		batch->drained++;
+	}
+	/*
+	 * These nodes are already claimed. Transfer, rather than reclaiming
+	 * or dropping them; the original global queue coalesces its normal IPI.
+	 */
+	while ((node = llist_del_first(&batch->works))) {
+		struct irq_work *work = llist_entry(node, struct irq_work, node.llist);
+
+		batch->spilled++;
+		__irq_work_queue_local(work);
+	}
+	__this_cpu_write(local_completion_batch, NULL);
+	batch->owner = NULL;
+	local_irq_restore(flags);
+	rcu_read_unlock();
+	preempt_enable();
+	migrate_enable();
+}
+EXPORT_SYMBOL_GPL(irq_work_local_end);
 
 static void irq_work_run_list(struct llist_head *list)
 {

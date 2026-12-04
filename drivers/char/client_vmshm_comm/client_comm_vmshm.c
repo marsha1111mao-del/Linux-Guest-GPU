@@ -28,7 +28,6 @@
 #include <linux/spinlock.h>
 #include <linux/vmshm_comm.h>
 #include <linux/vmshm_comm_protocol.h>
-#include <linux/vmshm_manager.h>
 #include <linux/workqueue.h>
 
 #define CLIENT_COMM_VMSHM_NAME		"client_comm_vmshm"
@@ -39,6 +38,7 @@
 #define CLIENT_COMM_VMSHM_PERF_BURST_ITERS	1024
 #define CLIENT_COMM_VMSHM_PERF_BURST_DEPTH	64
 #define CLIENT_COMM_VMSHM_RPC_STATS_MAX		64
+#define CLIENT_COMM_VMSHM_RX_WORK_BUDGET	256
 
 
 struct client_comm_vmshm_dev {
@@ -154,64 +154,30 @@ static const char *client_comm_vmshm_req_name(u32 type)
 		return "PERF_NOOP";
 	case VMSHM_COMM_PERF_REPORT_REQ:
 		return "PERF_REPORT";
-	case VMSHM_MANAGER_MSG_GET_OBJECT_REQ:
-		return "MANAGER_GET_OBJECT";
 	case PANTHOR_VMSHM_MSG_OPEN_SESSION_REQ:
 		return "OPEN_SESSION";
 	case PANTHOR_VMSHM_MSG_CLOSE_SESSION_REQ:
 		return "CLOSE_SESSION";
 	case PANTHOR_VMSHM_MSG_DEV_QUERY_REQ:
 		return "DEV_QUERY";
-	case PANTHOR_VMSHM_MSG_VM_CREATE_REQ:
-		return "VM_CREATE";
+	case PANTHOR_VMSHM_MSG_VM_IMPORT_REQ:
+		return "VM_IMPORT";
 	case PANTHOR_VMSHM_MSG_VM_DESTROY_REQ:
 		return "VM_DESTROY";
-	case PANTHOR_VMSHM_MSG_VM_BIND_REQ:
-		return "VM_BIND";
+	case PANTHOR_VMSHM_MSG_VM_SYNC_REQ:
+		return "VM_SYNC";
 	case PANTHOR_VMSHM_MSG_VM_GET_STATE_REQ:
 		return "VM_GET_STATE";
-	case PANTHOR_VMSHM_MSG_BO_CREATE_REQ:
-		return "BO_CREATE";
+	case PANTHOR_VMSHM_MSG_BO_IMPORT_REQ:
+		return "BO_IMPORT";
 	case PANTHOR_VMSHM_MSG_BO_DESTROY_REQ:
 		return "BO_DESTROY";
-	case PANTHOR_VMSHM_MSG_SNAPSHOT_RETIRE_REQ:
-		return "SNAPSHOT_RETIRE";
-	case PANTHOR_VMSHM_MSG_TRANSFER_CAPTURE_REQ:
-		return "TRANSFER_CAPTURE";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_SNAPSHOT_REQ:
-		return "SYNCOBJ_SNAPSHOT";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_CREATE_REQ:
-		return "SYNCOBJ_CREATE";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_DESTROY_REQ:
-		return "SYNCOBJ_DESTROY";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_WAIT_REQ:
-		return "SYNCOBJ_WAIT";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_TRANSFER_REQ:
-		return "SYNCOBJ_TRANSFER";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_TIMELINE_WAIT_REQ:
-		return "SYNCOBJ_TIMELINE_WAIT";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_RESET_REQ:
-		return "SYNCOBJ_RESET";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_SIGNAL_REQ:
-		return "SYNCOBJ_SIGNAL";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_TIMELINE_SIGNAL_REQ:
-		return "SYNCOBJ_TIMELINE_SIGNAL";
-	case PANTHOR_VMSHM_MSG_SYNCOBJ_QUERY_REQ:
-		return "SYNCOBJ_QUERY";
 	case PANTHOR_VMSHM_MSG_GROUP_CREATE_REQ:
 		return "GROUP_CREATE";
 	case PANTHOR_VMSHM_MSG_GROUP_DESTROY_REQ:
 		return "GROUP_DESTROY";
-	case PANTHOR_VMSHM_MSG_GROUP_GET_STATE_REQ:
-		return "GROUP_GET_STATE";
-	case PANTHOR_VMSHM_MSG_TILER_HEAP_CREATE_REQ:
-		return "TILER_HEAP_CREATE";
-	case PANTHOR_VMSHM_MSG_TILER_HEAP_DESTROY_REQ:
-		return "TILER_HEAP_DESTROY";
-	case PANTHOR_VMSHM_MSG_PLAN_REGISTER_REQ:
-		return "PLAN_REGISTER";
-	case PANTHOR_VMSHM_MSG_PLAN_EXEC_REQ:
-		return "PLAN_EXEC";
+	case PANTHOR_VMSHM_MSG_RMM_TASK_REQ:
+		return "RMM_TASK";
 	default:
 		return "UNKNOWN";
 	}
@@ -913,6 +879,8 @@ static int client_comm_vmshm_dispatch_response(struct client_comm_vmshm_dev *d)
 
 	if (ret)
 		return ret;
+	if (unlikely(!rx.reply_to))
+		return -EPROTO;
 
 	spin_lock(&d->waiters_lock);
 	list_for_each_entry(waiter, &d->waiters, node) {
@@ -952,10 +920,15 @@ static void client_comm_vmshm_rx_work(struct work_struct *work)
 	struct client_comm_vmshm_dev *d =
 		container_of(work, struct client_comm_vmshm_dev, rx_work);
 	bool rechecked = false;
+	unsigned int budget = CLIENT_COMM_VMSHM_RX_WORK_BUDGET;
 	int ret;
 
 	client_comm_vmshm_record_irq_work_latency(d);
 	for (;;) {
+		if (!budget--) {
+			schedule_work(&d->rx_work);
+			break;
+		}
 		ret = client_comm_vmshm_dispatch_response(d);
 		if (ret == -ENOENT && d->realm && d->irq_notify && !rechecked) {
 			ret = d->realm->arm(d->realm->channel);
@@ -1062,6 +1035,22 @@ static void client_comm_vmshm_receive(void *data)
 	schedule_work(&d->rx_work);
 }
 
+/* This local policy does not alter wire flags, identity or response parsing.
+ * Only the new typed advisory wait can sleep without the ordinary reply poll.
+ */
+static bool client_comm_vmshm_event_wait(u32 type, u32 flags, const void *payload,
+		u32 bytes, u32 reply_type, u32 reply_capacity)
+{
+	struct panthor_vmshm_rmm_task_req request;
+
+	if (type != PANTHOR_VMSHM_MSG_RMM_TASK_REQ || flags != 0U || payload == NULL ||
+	    bytes != sizeof(request) || reply_type != PANTHOR_VMSHM_MSG_RMM_TASK_RSP ||
+	    reply_capacity != sizeof(struct panthor_vmshm_rmm_task_rsp))
+		return false;
+	memcpy(&request, payload, sizeof(request));
+	return request.action == PANTHOR_VMSHM_RMM_TASK_WAIT_HINT;
+}
+
 int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 			   const void *req_payload, u32 req_len,
 			   u32 rsp_type, void *rsp_payload,
@@ -1086,6 +1075,8 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 		.req_type = req_type,
 	};
 	bool track_concurrency = stats_enabled && !serialize;
+	bool event_wait = client_comm_vmshm_event_wait(req_type, req_flags, req_payload,
+		req_len, rsp_type, rsp_payload_capacity);
 
 	if (req_len && !req_payload)
 		return -EINVAL;
@@ -1120,8 +1111,15 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 	}
 
 	seq = (u64)atomic64_inc_return(&d->next_seq);
+	if (unlikely(!seq)) {
+		seq = (u64)atomic64_inc_return(&d->next_seq);
+		if (unlikely(!seq)) {
+			ret = -EOVERFLOW;
+			goto out_unlock;
+		}
+	}
 	tx.seq = seq;
-	timeout_ms = client_comm_vmshm_rpc_timeout();
+	timeout_ms = event_wait ? 20U : client_comm_vmshm_rpc_timeout();
 
 	{
 		struct client_comm_vmshm_waiter waiter = {
@@ -1157,7 +1155,8 @@ int client_comm_vmshm_call(u32 req_type, u32 req_flags,
 		timeout = msecs_to_jiffies(timeout_ms);
 		expires = jiffies + timeout;
 		wait_start_ns = stats_enabled ? ktime_get_ns() : 0;
-		client_comm_vmshm_poll_response(d, &waiter);
+		if (!event_wait)
+			client_comm_vmshm_poll_response(d, &waiter);
 		if (stats_enabled) {
 			phase_start_ns = ktime_get_ns();
 			sample.reply_poll_ns += phase_start_ns - wait_start_ns;

@@ -70,8 +70,7 @@ enum realm_xshm_pool_operation {
 	REALM_XSHM_POOL_WRITE,
 	REALM_XSHM_POOL_BIND,
 	REALM_XSHM_POOL_UNBIND,
-	/* Queue plus GPU payload allocator, using the same authenticated grant. */
-	REALM_XSHM_POOL_BIND_GPU,
+	/* Operation 7 (retired GPU payload binding) is not reused. */
 };
 
 /* Up to eight persistent pools per Realm. No DMA state transition is used:

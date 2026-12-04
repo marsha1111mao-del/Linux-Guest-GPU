@@ -4,11 +4,10 @@ config DRM_PANTHOR_PROXY
 	tristate "Panthor proxy VM vmshm bridge"
 	depends on DRM && ARM64
 	depends on PROXY_VMSHM_COMM
-	depends on PROXY_VMSHM_MANAGER
 	depends on DRM_PANTHOR
 	help
-	  Proxy-side bridge for Panthor client VM queries. It receives Panthor
-	  DEV_QUERY requests over proxy_vmshm_comm and answers them using the
-	  real Panthor DRM driver running in the proxy VM.
+	  Proxy-side metadata service for private Client BOs and GPU address
+	  spaces. RMM validates group reservations and performs typed task
+	  operations; this service cannot map Client data or publish native work.
 
-	  Say N unless this kernel runs inside the proxy VM that owns the GPU.
+	  Say N unless this kernel runs the RMM-mediated GPU proxy service.

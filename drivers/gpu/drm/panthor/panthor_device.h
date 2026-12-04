@@ -316,13 +316,12 @@ const char *panthor_exception_name(struct panthor_device *ptdev,
  *
  * void (*handler)(struct panthor_device *, u32 status);
  */
-#define PANTHOR_IRQ_HANDLER_WITH_HOOKS(__name, __reg_prefix, __handler, __early, __post)	\
+#define PANTHOR_IRQ_HANDLER_WITH_POST(__name, __reg_prefix, __handler, __post)	\
 static irqreturn_t panthor_ ## __name ## _irq_raw_handler(int irq, void *data)			\
 {												\
 	struct panthor_irq *pirq = data;							\
 	struct panthor_device *ptdev = pirq->ptdev;						\
 	u64 __stats_start = panthor_ ## __name ## _irq_stats_raw_begin();			\
-	void (*early)(struct panthor_device *, u32) = __early;				\
 	u32 status;									\
 												\
 	if (atomic_read(&pirq->suspended)) {							\
@@ -336,8 +335,6 @@ static irqreturn_t panthor_ ## __name ## _irq_raw_handler(int irq, void *data)		
 	}											\
 												\
 	gpu_write(ptdev, __reg_prefix ## _INT_MASK, 0);						\
-	if (early)									\
-		early(ptdev, status);							\
 	panthor_ ## __name ## _irq_stats_raw_end(__stats_start, true);			\
 	return IRQ_WAKE_THREAD;									\
 }												\
@@ -401,9 +398,6 @@ static int panthor_request_ ## __name ## _irq(struct panthor_device *ptdev,			\
 					 IRQF_SHARED, KBUILD_MODNAME "-" # __name,		\
 					 pirq);							\
 }
-
-#define PANTHOR_IRQ_HANDLER_WITH_POST(__name, __reg_prefix, __handler, __post) \
-	PANTHOR_IRQ_HANDLER_WITH_HOOKS(__name, __reg_prefix, __handler, NULL, __post)
 
 #define PANTHOR_IRQ_HANDLER(__name, __reg_prefix, __handler) \
 	PANTHOR_IRQ_HANDLER_WITH_POST(__name, __reg_prefix, __handler, NULL)

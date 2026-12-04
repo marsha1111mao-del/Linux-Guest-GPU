@@ -30,9 +30,10 @@
 #define PROXY_COMM_VMSHM_NAME		"proxy_comm_vmshm"
 #define PROXY_COMM_VMSHM_SELFTEST_REQ	0x54534551U /* "TSEQ" */
 #define PROXY_COMM_VMSHM_SELFTEST_RSP	0x54534552U /* "TSER" */
-/* Panthor registers 33 request types, in addition to manager/test services. */
+/* Current Panthor metadata/task requests and transport test services. */
 #define PROXY_COMM_VMSHM_MAX_HANDLERS	64
 #define PROXY_COMM_VMSHM_MAX_CHANNELS	32
+#define PROXY_COMM_VMSHM_RX_WORK_BUDGET	256
 
 enum proxy_comm_vmshm_obj_type {
 	PROXY_COMM_VMSHM_OBJ_QUEUE = 1,
@@ -1245,8 +1246,9 @@ static int proxy_comm_vmshm_dispatch_one(struct proxy_comm_vmshm_dev *d)
 static void proxy_comm_vmshm_drain_rx(struct proxy_comm_vmshm_dev *d)
 {
 	bool rechecked = false;
+	unsigned int budget = PROXY_COMM_VMSHM_RX_WORK_BUDGET;
 
-	for (;;) {
+	while (budget--) {
 		int ret = proxy_comm_vmshm_dispatch_one(d);
 
 		if (!ret) {
@@ -1272,6 +1274,8 @@ static void proxy_comm_vmshm_drain_rx(struct proxy_comm_vmshm_dev *d)
 				    ret);
 		return;
 	}
+
+	schedule_work(&d->rx_work);
 }
 
 static void proxy_comm_vmshm_rx_work(struct work_struct *work)

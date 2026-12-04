@@ -63,8 +63,7 @@ void panthor_vm_pool_destroy(struct panthor_file *pfile);
 int panthor_vm_pool_create(struct panthor_file *pfile);
 int panthor_vm_pool_create_vm(struct panthor_device *ptdev,
 			      struct panthor_vm_pool *pool,
-			      struct drm_panthor_vm_create *args,
-			      bool managed_vmshm);
+			      struct drm_panthor_vm_create *args);
 int panthor_vm_pool_create_private_vm(struct panthor_device *ptdev,
 		struct panthor_vm_pool *pool, struct drm_panthor_vm_create *args,
 		u64 channel, u64 context);
@@ -73,7 +72,6 @@ struct panthor_vm *panthor_vm_pool_get_vm(struct panthor_vm_pool *pool, u32 hand
 
 bool panthor_vm_has_unhandled_faults(struct panthor_vm *vm);
 bool panthor_vm_is_unusable(struct panthor_vm *vm);
-bool panthor_vm_is_managed(struct panthor_vm *vm);
 
 /*
  * PANTHOR_VM_KERNEL_AUTO_VA: Use this magic address when you want the GEM
@@ -87,12 +85,12 @@ void panthor_vm_free_va(struct panthor_vm *vm, struct drm_mm_node *va_node);
 
 int panthor_vm_bind_exec_sync_op(struct drm_file *file,
 				 struct panthor_vm *vm,
-				 struct drm_panthor_vm_bind_op *op, u64 authorization);
+				 struct drm_panthor_vm_bind_op *op, u64 mapping_version);
 
 struct drm_sched_job *
 panthor_vm_bind_job_create(struct drm_file *file,
 			   struct panthor_vm *vm,
-			   const struct drm_panthor_vm_bind_op *op, u64 authorization);
+			   const struct drm_panthor_vm_bind_op *op, u64 mapping_version);
 void panthor_vm_bind_job_put(struct drm_sched_job *job);
 int panthor_vm_bind_job_prepare_resvs(struct drm_exec *exec,
 				      struct drm_sched_job *job);

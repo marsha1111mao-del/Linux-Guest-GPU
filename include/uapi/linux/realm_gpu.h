@@ -48,6 +48,33 @@
 #define REALM_GPU_CAP_TASK_FINISH 17179869184ULL
 #define REALM_GPU_CAP_TASK_DISPATCH 34359738368ULL
 #define REALM_GPU_CAP_TASK_STAGE_HINT 68719476736ULL
+#define REALM_GPU_CAP_MAP_TRANSACTION 137438953472ULL
+#define REALM_GPU_CAP_TASK_MAPPING_VERSION 274877906944ULL
+#define REALM_GPU_CAP_TASK_DISPATCH_LIVE 549755813888ULL
+#define REALM_GPU_CAP_BO_IDLE 1099511627776ULL
+#define REALM_GPU_CAP_TASK_OBSERVATION 2199023255552ULL
+#define REALM_GPU_CAP_IRQ_SECURITY 4398046511104ULL
+#define REALM_GPU_CAP_TASK_OBSERVER 8796093022208ULL
+#define REALM_GPU_IRQ_PROGRESS 1U
+#define REALM_GPU_IRQ_FAULT 2U
+#define REALM_GPU_IRQ_COMPLETE 3U
+#define REALM_GPU_IRQ_SOURCE_PHYSICAL 1U
+#define REALM_GPU_IRQ_SOURCE_ROOT_SAMPLE 2U
+#define REALM_GPU_IRQ_SOURCE_SIMULATION 4U
+#define REALM_GPU_IRQ_EVENT_FAULT 8U
+#define REALM_GPU_OBSERVATION_READY 1U
+#define REALM_GPU_OBSERVATION_STARTED 2U
+#define REALM_GPU_OBSERVATION_PENDING 4U
+#define REALM_GPU_OBSERVATION_QUIESCED 8U
+#define REALM_GPU_OBSERVATION_COMPLETED 16U
+#define REALM_GPU_OBSERVATION_RETURNED 32U
+#define REALM_GPU_OBSERVATION_QUARANTINED 64U
+#define REALM_GPU_OBSERVATION_FAILED 128U
+#define REALM_GPU_OBSERVATION_START_ATTEMPTED 256U
+#define REALM_GPU_OBSERVATION_STOP_ATTEMPTED 512U
+#define REALM_GPU_OBSERVATION_LIVE 1024U
+#define REALM_GPU_OBSERVATION_RMM_SOURCE 65536U
+#define REALM_GPU_TASK_MAPPING_VERSION 4U
 #define REALM_GPU_TASK_DEFERRED 1U
 #define REALM_GPU_TASK_DELEGATE 2U
 #define REALM_GPU_TASK_BATCH_MAX 6U
@@ -90,8 +117,8 @@ enum realm_gpu_operation {
 	REALM_GPU_GROUP_INSPECT,
 	REALM_GPU_GROUP_VALIDATE,
 	REALM_GPU_GROUP_CONFIGURE,
-	REALM_GPU_TASK_STAGE,
-	REALM_GPU_TASK_CANCEL,
+	/* Operation 35 (retired single-command STAGE) is not reused. */
+	REALM_GPU_TASK_CANCEL = 36,
 	REALM_GPU_TASK_VALIDATE,
 	REALM_GPU_TASK_PREPARE,
 	REALM_GPU_TASK_READY,
@@ -116,11 +143,67 @@ enum realm_gpu_operation {
 	REALM_GPU_TASK_READY_LAUNCH,
 	REALM_GPU_TASK_FINISH,
 	REALM_GPU_TASK_DISPATCH,
-	REALM_GPU_TASK_STAGE_HINT
+	REALM_GPU_TASK_STAGE_HINT,
+	REALM_GPU_MAP_BEGIN,
+	REALM_GPU_MAP_STEP,
+	REALM_GPU_MAP_ABORT,
+	REALM_GPU_MAPPING_VERSION,
+	REALM_GPU_SERVICE_MAPPING_VERSION,
+	REALM_GPU_TASK_DISPATCH_LEASE,
+	REALM_GPU_TASK_DISPATCH_LIVE,
+	REALM_GPU_BO_IDLE,
+	REALM_GPU_TASK_OBSERVATION,
+	REALM_GPU_TASK_IRQ_PEEK,
+	REALM_GPU_TASK_IRQ_CLAIM,
+	REALM_GPU_IRQ_STATUS,
+	REALM_GPU_IRQ_SELFTEST,
+	REALM_GPU_GROUP_IRQ_PEEK,
+	REALM_GPU_GROUP_IRQ_CLAIM,
+	REALM_GPU_TASK_OBSERVER_ARM,
+	REALM_GPU_TASK_OBSERVER_POLL
 };
-#define REALM_GPU_MAX_OPERATION REALM_GPU_TASK_STAGE_HINT
+#define REALM_GPU_MAX_OPERATION REALM_GPU_TASK_OBSERVER_POLL
 
-/* TASK_DISPATCH: isolated service, handle=token, args=[channel,context,group,0,0].
+/* BO_IDLE: owner-only read-only query, zero args. SUCCESS=[bytes,0,0,0]
+ * proves a fully registered NC BO has no mapping, pending grant/transaction
+ * or execution/cache hold at this call. Does not revoke or reset anything.
+ * Callers serialize reuse against their own mapping/submission operations. */
+
+/* MAP_BEGIN: context handle, args=[page-aligned snapshot IPA,0,0,0,0].
+ * Kernel callers copy this descriptor to a temporary private page.
+ * MAP_STEP: transaction handle, args=[sequence,0,0,0,0].
+ * MAP_ABORT: transaction handle, zero args. Aborting edited PTEs quarantines
+ * the context; only trusted reset/revocation can release uncertain backing.
+ * MAPPING_VERSION: context handle, zero args. SERVICE_MAPPING_VERSION uses
+ * args=[authenticated channel,0,0,0,0]; neither returns an address.
+ * Transaction replies: [token, committed-or-base version, next seq, phase].
+ * Status INCOMPLETE never permits a bind fence or task launch.
+ */
+struct realm_gpu_map_request {
+	__u64 request_id, version;
+	__u64 object, offset, iova, count, prot;
+};
+
+enum realm_gpu_map_phase {
+	REALM_GPU_MAP_RESERVE = 1,
+	REALM_GPU_MAP_APPLY,
+	REALM_GPU_MAP_COMMIT,
+	REALM_GPU_MAP_DONE,
+	REALM_GPU_MAP_ABORTED,
+	REALM_GPU_MAP_FAILED
+};
+
+/* TASK_DISPATCH_LEASE: isolated service, same arguments as TASK_DISPATCH.
+ * Explicitly permits Client continuation within this task's retained domain.
+ * TASK_DISPATCH_LIVE: actual Client, handle=token,
+ * args=[channel,authoritative mapping version,0,0,0]. Uses only the exact
+ * group's hidden, drained anchor and its unconsumed service permission.
+ * SUCCESS=[0,0,0,0] is a no-side-effect miss, permitting Proxy fallback.
+ * SUCCESS=[4|5,queue,0,0] has DISPATCH semantics. Any error/uncertain result
+ * forbids replay through Proxy. FINISH and its 32/8/1 domain bound remain.
+ */
+
+/* TASK_DISPATCH: isolated service, handle=token, args=[channel,context,group,version,0].
  * Requires the original Client's STAGE_BATCH DEFERRED|DELEGATE consent.
  * Consumes that consent once, then performs PREPARE_LAUNCH and one bounded
  * READY_LAUNCH. SUCCESS=[4,queue,0,0] means prepared but still needs Client
@@ -316,16 +399,13 @@ enum realm_gpu_operation {
  *   Results=[count, ring/completion pages, 0, 0]. Failure can retain partial
  *   resources in the existing group; typed destruction is required.
  * Registration alone does not authorize a service mapping. Authorizations
- * TASK_STAGE: actual Client, handle=group,
- *   args=[channel, queue_index, stream_GPU_VA, stream_bytes, latest_flush].
- *   Nonempty 8-byte aligned stream, at most 512 mapped pages. Authenticates
- *   private mapped backing, freezes context mappings and generates an RMM
- *   private native CALL/sync wrapper. Returns [token, queue_index, 0, 0].
- *   No ring publication, task execution, dependencies or completion proof.
  * TASK_STAGE_BATCH: actual Client, handle=group,
  *   args=[userspace command-array pointer, channel, count (1..6), flags, 0].
  *   flags=TASK_DEFERRED keeps INSERT zero until actual Client TASK_PUBLISH;
  *   flags=0 retains the diagnostic all-members publication path.
+ *   TASK_MAPPING_VERSION (CAP_TASK_MAPPING_VERSION) returns the authoritative
+ *   mapping version in result[3], under the acquired context mapping hold.
+ *   Without this flag result[3] remains zero for existing diagnostic callers.
  *   Kernel copies array to a private page, RMM snapshots it once. Each member
  *   has 64-byte aligned start and 8-byte aligned size, or both zero for a
  *   fence-only member. The whole batch walks at most 512 command pages,
