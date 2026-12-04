@@ -28,6 +28,7 @@
 
 #include "panthor_devfreq.h"
 #include "panthor_device.h"
+#include "panthor_native.h"
 #include "panthor_fw.h"
 #include "panthor_gem.h"
 #include "panthor_gpu.h"
@@ -1595,6 +1596,7 @@ csg_slot_sync_state_locked(struct panthor_device *ptdev, u32 csg_id)
 	case CSG_STATE_START:
 	case CSG_STATE_RESUME:
 		new_state = PANTHOR_CS_GROUP_ACTIVE;
+		panthor_native_first_run(ptdev);
 		break;
 	case CSG_STATE_TERMINATE:
 		new_state = PANTHOR_CS_GROUP_TERMINATED;
@@ -3226,6 +3228,7 @@ void panthor_sched_suspend(struct panthor_device *ptdev)
 	if (upd_ctx.timedout_mask) {
 		u32 slot_mask = upd_ctx.timedout_mask;
 
+		panthor_native_save_failed(ptdev);
 		drm_err(&ptdev->base, "CSG suspend failed, escalating to termination");
 		csgs_upd_ctx_init(&upd_ctx);
 		while (slot_mask) {
@@ -3267,8 +3270,10 @@ void panthor_sched_suspend(struct panthor_device *ptdev)
 		bool flush_caches_failed = false;
 		u32 slot_mask = suspended_slots;
 
-		if (panthor_gpu_flush_caches(ptdev, CACHE_CLEAN, CACHE_CLEAN, 0))
+		if (panthor_gpu_flush_caches(ptdev, CACHE_CLEAN, CACHE_CLEAN, 0)) {
 			flush_caches_failed = true;
+			panthor_native_save_failed(ptdev);
+		}
 
 		while (slot_mask) {
 			u32 csg_id = ffs(slot_mask) - 1;
@@ -3289,6 +3294,13 @@ void panthor_sched_suspend(struct panthor_device *ptdev)
 		group = csg_slot->group;
 		if (!group)
 			continue;
+
+		/* An explicitly destroyed group need not survive handoff. Preserve
+		 * actual fault/timeout failures, including on destroyed groups.
+		 */
+		if (group->timedout || group->fatal_queues ||
+		    (!group->destroyed && !group_can_run(group)))
+			panthor_native_save_failed(ptdev);
 
 		group_get(group);
 
@@ -3328,6 +3340,8 @@ void panthor_sched_pre_reset(struct panthor_device *ptdev)
 	 */
 	cancel_work_sync(&sched->sync_upd_work);
 	cancel_delayed_work_sync(&sched->tick_work);
+	if (ptdev->native)
+		cancel_work_sync(&sched->fw_events_work);
 
 	panthor_sched_suspend(ptdev);
 
@@ -3347,6 +3361,28 @@ void panthor_sched_pre_reset(struct panthor_device *ptdev)
 	}
 
 	mutex_unlock(&sched->reset.lock);
+}
+
+/* Called after the native firmware IRQ and MCU are stopped. No firmware
+ * event may outlive the old CSG slot binding and be applied to a new one.
+ */
+bool panthor_sched_native_quiesced(struct panthor_device *ptdev)
+{
+	struct panthor_scheduler *sched = ptdev->scheduler;
+	bool stopped = true;
+
+	cancel_work_sync(&sched->fw_events_work);
+	mutex_lock(&sched->lock);
+	if (!atomic_read(&sched->reset.in_progress))
+		stopped = false;
+	for (u32 i = 0; i < sched->csg_slot_count; i++) {
+		if (sched->csg_slots[i].group)
+			stopped = false;
+	}
+	atomic_set(&sched->fw_events, 0);
+	atomic_set(&sched->idle_event, 0);
+	mutex_unlock(&sched->lock);
+	return stopped;
 }
 
 void panthor_sched_post_reset(struct panthor_device *ptdev, bool reset_failed)

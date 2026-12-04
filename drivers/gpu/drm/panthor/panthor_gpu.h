@@ -11,6 +11,7 @@ int panthor_gpu_init(struct panthor_device *ptdev);
 void panthor_gpu_init_info(struct panthor_device *ptdev);
 void panthor_gpu_unplug(struct panthor_device *ptdev);
 void panthor_gpu_suspend(struct panthor_device *ptdev);
+int panthor_gpu_native_suspend(struct panthor_device *ptdev);
 void panthor_gpu_resume(struct panthor_device *ptdev);
 
 int panthor_gpu_block_power_on(struct panthor_device *ptdev,

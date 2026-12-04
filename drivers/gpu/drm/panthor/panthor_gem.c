@@ -107,6 +107,14 @@ panthor_gem_sync_realm_private_bo(struct panthor_gem_object *bo,
 			return -EINVAL;
 
 		phys = page_to_phys(page) + page_off;
+		/* One cache operation and completion barrier per physical run. */
+		while (offset + chunk < end) {
+			page = shmem->pages[++page_idx];
+			if (!page || page_to_phys(page) != phys + chunk)
+				break;
+			chunk += min_t(size_t, PAGE_SIZE, end - offset - chunk);
+		}
+
 		if (dir == DMA_FROM_DEVICE)
 			arch_sync_dma_for_cpu(phys, chunk, dir);
 		else

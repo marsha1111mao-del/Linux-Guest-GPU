@@ -497,6 +497,7 @@ panthor_fw_alloc_suspend_buf_mem(struct panthor_device *ptdev, size_t size);
 struct panthor_vm *panthor_fw_vm(struct panthor_device *ptdev);
 
 void panthor_fw_pre_reset(struct panthor_device *ptdev, bool on_hang);
+int panthor_fw_native_suspend(struct panthor_device *ptdev);
 int panthor_fw_post_reset(struct panthor_device *ptdev);
 
 static inline void panthor_fw_suspend(struct panthor_device *ptdev)

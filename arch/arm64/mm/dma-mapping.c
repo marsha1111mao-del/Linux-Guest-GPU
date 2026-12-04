@@ -7,6 +7,7 @@
 #include <linux/gfp.h>
 #include <linux/cache.h>
 #include <linux/dma-map-ops.h>
+#include <linux/export.h>
 #include <xen/xen.h>
 
 #include <asm/cacheflush.h>
@@ -19,6 +20,8 @@ void arch_sync_dma_for_device(phys_addr_t paddr, size_t size,
 
 	dcache_clean_poc(start, start + size);
 }
+/* Native modular Panthor maintains Realm-shared BO backing explicitly. */
+EXPORT_SYMBOL_GPL(arch_sync_dma_for_device);
 
 void arch_sync_dma_for_cpu(phys_addr_t paddr, size_t size,
 			   enum dma_data_direction dir)
@@ -30,6 +33,7 @@ void arch_sync_dma_for_cpu(phys_addr_t paddr, size_t size,
 
 	dcache_inval_poc(start, start + size);
 }
+EXPORT_SYMBOL_GPL(arch_sync_dma_for_cpu);
 
 void arch_dma_prep_coherent(struct page *page, size_t size)
 {

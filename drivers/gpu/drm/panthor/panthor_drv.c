@@ -33,6 +33,7 @@
 #include "panthor_gpu.h"
 #include "panthor_heap.h"
 #include "panthor_mmu.h"
+#include "panthor_native.h"
 #include "panthor_regs.h"
 #include "panthor_sched.h"
 
@@ -2383,11 +2384,75 @@ static int panthor_mmap(struct file *filp, struct vm_area_struct *vma)
 	return ret;
 }
 
+static bool panthor_native_ioctl_mutates(unsigned int cmd)
+{
+	return _IOC_NR(cmd) >= DRM_COMMAND_BASE || cmd == DRM_IOCTL_GEM_CLOSE ||
+	       cmd == DRM_IOCTL_PRIME_FD_TO_HANDLE;
+}
+
+static long panthor_native_ioctl(struct file *filp, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct drm_file *file = filp->private_data;
+	struct panthor_device *ptdev = container_of(file->minor->dev,
+						 struct panthor_device, base);
+	long ret;
+
+	if (!ptdev->native || !panthor_native_ioctl_mutates(cmd))
+		return drm_ioctl(filp, cmd, arg);
+	ret = panthor_native_enter(ptdev);
+	if (ret)
+		return ret;
+	ret = drm_ioctl(filp, cmd, arg);
+	panthor_native_exit(ptdev);
+	return ret;
+}
+
+#ifdef CONFIG_COMPAT
+static long panthor_native_compat_ioctl(struct file *filp, unsigned int cmd,
+					unsigned long arg)
+{
+	struct drm_file *file = filp->private_data;
+	struct panthor_device *ptdev = container_of(file->minor->dev,
+						 struct panthor_device, base);
+	long ret;
+
+	if (!ptdev->native || !panthor_native_ioctl_mutates(cmd))
+		return drm_compat_ioctl(filp, cmd, arg);
+	ret = panthor_native_enter(ptdev);
+	if (ret)
+		return ret;
+	ret = drm_compat_ioctl(filp, cmd, arg);
+	panthor_native_exit(ptdev);
+	return ret;
+}
+#else
+#define panthor_native_compat_ioctl NULL
+#endif
+
+static int panthor_native_release(struct inode *inode, struct file *filp)
+{
+	struct drm_file *file = filp->private_data;
+	struct panthor_device *ptdev = container_of(file->minor->dev,
+						 struct panthor_device, base);
+	int ret;
+
+	if (!ptdev->native)
+		return drm_release(inode, filp);
+	drm_dev_get(&ptdev->base);
+	panthor_native_release_enter(ptdev);
+	ret = drm_release(inode, filp);
+	panthor_native_exit(ptdev);
+	drm_dev_put(&ptdev->base);
+	return ret;
+}
+
 static const struct file_operations panthor_drm_driver_fops = {
+	.owner = THIS_MODULE,
 	.open = drm_open,
-	.release = drm_release,
-	.unlocked_ioctl = drm_ioctl,
-	.compat_ioctl = drm_compat_ioctl,
+	.release = panthor_native_release,
+	.unlocked_ioctl = panthor_native_ioctl,
+	.compat_ioctl = panthor_native_compat_ioctl,
 	.poll = drm_poll,
 	.read = drm_read,
 	.llseek = noop_llseek,

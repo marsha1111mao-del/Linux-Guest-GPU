@@ -23,6 +23,7 @@
 #include "panthor_fw.h"
 #include "panthor_gpu.h"
 #include "panthor_mmu.h"
+#include "panthor_native.h"
 #include "panthor_regs.h"
 #include "panthor_sched.h"
 
@@ -98,6 +99,11 @@ static void panthor_device_reset_work(struct work_struct *work)
 	struct panthor_device *ptdev =
 		container_of(work, struct panthor_device, reset.work);
 	int ret = 0, cookie;
+
+	if (panthor_native_reset_blocked(ptdev)) {
+		atomic_set(&ptdev->reset.pending, 0);
+		return;
+	}
 
 	if (atomic_read(&ptdev->pm.state) != PANTHOR_DEVICE_PM_STATE_ACTIVE) {
 		/*
@@ -191,6 +197,9 @@ int panthor_device_init(struct panthor_device *ptdev)
 
 	ptdev->coherent = device_get_dma_attr(ptdev->base.dev) ==
 			  DEV_DMA_COHERENT;
+	ret = panthor_native_init(ptdev);
+	if (ret)
+		return ret;
 
 	init_completion(&ptdev->unplug.done);
 	ret = drmm_mutex_init(&ptdev->base, &ptdev->unplug.lock);
@@ -302,6 +311,10 @@ int panthor_device_init(struct panthor_device *ptdev)
 	/* ~3 frames */
 	pm_runtime_set_autosuspend_delay(ptdev->base.dev, 50);
 	pm_runtime_use_autosuspend(ptdev->base.dev);
+
+	ret = panthor_native_register(ptdev);
+	if (ret)
+		goto err_disable_autosuspend;
 
 	ret = drm_dev_register(&ptdev->base, 0);
 	if (ret)

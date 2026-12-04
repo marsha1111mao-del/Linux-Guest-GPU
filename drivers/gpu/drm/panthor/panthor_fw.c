@@ -1376,6 +1376,26 @@ void panthor_fw_pre_reset(struct panthor_device *ptdev, bool on_hang)
 	panthor_job_irq_suspend(&ptdev->fw->irq);
 }
 
+/* Gracefully save the firmware context, then disable the MCU. A HALT ACK
+ * alone is insufficient for RMM's stopped-device certificate. Never replace
+ * failed state save by a reset and claim the original context is resumable.
+ */
+int panthor_fw_native_suspend(struct panthor_device *ptdev)
+{
+	u32 status;
+	int ret;
+
+	panthor_fw_pre_reset(ptdev, false);
+	if (!ptdev->fw->fast_reset)
+		return -EIO;
+	gpu_write(ptdev, MCU_CONTROL, 0);
+	ret = readl_poll_timeout(ptdev->iomem + MCU_STATUS, status,
+				 status == 0, 10, 100000);
+	if (!ret)
+		gpu_write(ptdev, JOB_INT_CLEAR, gpu_read(ptdev, JOB_INT_RAWSTAT));
+	return ret;
+}
+
 /**
  * panthor_fw_post_reset() - Call after a reset.
  * @ptdev: Device.

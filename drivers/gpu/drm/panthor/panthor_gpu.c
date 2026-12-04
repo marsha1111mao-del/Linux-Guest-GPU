@@ -469,6 +469,29 @@ int panthor_gpu_soft_reset(struct panthor_device *ptdev)
  * Suspend the GPU irq. This should be called last in the suspend procedure,
  * after all other blocks have been suspented.
  */
+/* Persistent handoff: the RMM controls reset frequency. The caller has
+ * stopped queues/MCU and disabled address spaces before masking this IRQ.
+ */
+int panthor_gpu_native_suspend(struct panthor_device *ptdev)
+{
+	u32 pending, status;
+	int ret;
+
+	/* MCU disable and AS flush may finish before final power/bus activity
+	 * settles. Wait for that state, rather than letting an ordinary handoff
+	 * be misclassified by the RMM as an uncertain save requiring recovery.
+	 */
+	ret = readl_poll_timeout(ptdev->iomem + GPU_STATUS, status,
+		!(status & (GPU_STATUS_ACTIVE | GPU_STATUS_PWR_ACTIVE |
+			    GPU_STATUS_PAGE_FAULT | GPU_STATUS_PROTM_ACTIVE)),
+		10, 100000);
+	panthor_gpu_irq_suspend(&ptdev->gpu->irq);
+	pending = gpu_read(ptdev, GPU_INT_RAWSTAT);
+	panthor_native_fault_before_clear(ptdev, GPU_INT_RAWSTAT, pending);
+	gpu_write(ptdev, GPU_INT_CLEAR, pending);
+	return ret;
+}
+
 void panthor_gpu_suspend(struct panthor_device *ptdev)
 {
 	/*

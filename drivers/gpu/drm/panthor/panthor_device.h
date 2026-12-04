@@ -30,6 +30,11 @@ struct panthor_fw;
 struct panthor_perfcnt;
 struct panthor_vm;
 struct panthor_vm_pool;
+struct panthor_native_state;
+
+void panthor_native_fault_before_clear(struct panthor_device *ptdev,
+				      u32 rawstat_reg, u32 status);
+void panthor_native_save_failed(struct panthor_device *ptdev);
 
 /**
  * enum panthor_device_pm_state - PM state
@@ -94,6 +99,9 @@ struct panthor_device {
 
 	/* Metadata-only Proxy service: RMM owns firmware, MMIO and execution. */
 	bool rmm_service;
+
+	/* Separate from runtime PM; parked BOs and original fences stay live. */
+	struct panthor_native_state *native;
 
 	/** @phys_addr: Physical address of the iomem region. */
 	phys_addr_t phys_addr;
@@ -334,6 +342,7 @@ static irqreturn_t panthor_ ## __name ## _irq_raw_handler(int irq, void *data)		
 		return IRQ_NONE;								\
 	}											\
 												\
+	panthor_native_fault_before_clear(ptdev, __reg_prefix ## _INT_RAWSTAT, status); \
 	gpu_write(ptdev, __reg_prefix ## _INT_MASK, 0);						\
 	panthor_ ## __name ## _irq_stats_raw_end(__stats_start, true);			\
 	return IRQ_WAKE_THREAD;									\
@@ -352,6 +361,7 @@ static irqreturn_t panthor_ ## __name ## _irq_threaded_handler(int irq, void *da
 												\
 		if (!status)									\
 			break;									\
+		panthor_native_fault_before_clear(ptdev, __reg_prefix ## _INT_RAWSTAT, status); \
 		gpu_write(ptdev, __reg_prefix ## _INT_CLEAR, status);				\
 		panthor_ ## __name ## _irq_stats_thread_loop(status);			\
 												\
@@ -380,6 +390,9 @@ static inline void panthor_ ## __name ## _irq_resume(struct panthor_irq *pirq, u
 {												\
 	atomic_set(&pirq->suspended, false);							\
 	pirq->mask = mask;									\
+	if (pirq->ptdev->native)								\
+		panthor_native_fault_before_clear(pirq->ptdev, __reg_prefix ## _INT_RAWSTAT, \
+			gpu_read(pirq->ptdev, __reg_prefix ## _INT_RAWSTAT) & mask); \
 	gpu_write(pirq->ptdev, __reg_prefix ## _INT_CLEAR, mask);				\
 	gpu_write(pirq->ptdev, __reg_prefix ## _INT_MASK, mask);				\
 }												\

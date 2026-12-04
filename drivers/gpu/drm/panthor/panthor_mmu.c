@@ -846,6 +846,9 @@ out_enable_as:
 	 * before enabling the AS.
 	 */
 	if (ptdev->mmu->as.faulty_mask & panthor_mmu_as_fault_mask(ptdev, as)) {
+		if (ptdev->native)
+			panthor_native_fault_before_clear(ptdev, MMU_INT_RAWSTAT,
+				gpu_read(ptdev, MMU_INT_RAWSTAT) & panthor_mmu_as_fault_mask(ptdev, as));
 		gpu_write(ptdev, MMU_INT_CLEAR,
 			  panthor_mmu_as_fault_mask(ptdev, as));
 		ptdev->mmu->as.faulty_mask &=
@@ -2004,21 +2007,37 @@ PANTHOR_IRQ_HANDLER(mmu, MMU, panthor_mmu_irq_handler);
  *
  * We also suspend the MMU IRQ.
  */
-void panthor_mmu_suspend(struct panthor_device *ptdev)
+int panthor_mmu_native_suspend(struct panthor_device *ptdev)
 {
+	int first_error = 0;
+
 	mutex_lock(&ptdev->mmu->as.slots_lock);
 	for (u32 i = 0; i < ARRAY_SIZE(ptdev->mmu->as.slots); i++) {
 		struct panthor_vm *vm = ptdev->mmu->as.slots[i].vm;
 
 		if (vm) {
-			drm_WARN_ON(&ptdev->base,
-				    panthor_mmu_as_disable(ptdev, i));
+			int ret = panthor_mmu_as_disable(ptdev, i);
+
+			if (ret && !first_error)
+				first_error = ret;
 			panthor_vm_release_as_locked(vm);
 		}
 	}
 	mutex_unlock(&ptdev->mmu->as.slots_lock);
 
 	panthor_mmu_irq_suspend(&ptdev->mmu->irq);
+	if (ptdev->native) {
+		u32 pending = gpu_read(ptdev, MMU_INT_RAWSTAT);
+
+		panthor_native_fault_before_clear(ptdev, MMU_INT_RAWSTAT, pending);
+		gpu_write(ptdev, MMU_INT_CLEAR, pending);
+	}
+	return first_error;
+}
+
+void panthor_mmu_suspend(struct panthor_device *ptdev)
+{
+	drm_WARN_ON(&ptdev->base, panthor_mmu_native_suspend(ptdev));
 }
 
 /**
