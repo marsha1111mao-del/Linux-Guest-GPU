@@ -3030,6 +3030,11 @@ int panthor_vm_sync_mapped_bos(struct panthor_vm *vm,
 	}
 	mutex_unlock(&vm->op_lock);
 
+	if (dir == DMA_FROM_DEVICE)
+		dma_rmb();
+	else
+		dma_wmb();
+
 	return ret;
 }
 

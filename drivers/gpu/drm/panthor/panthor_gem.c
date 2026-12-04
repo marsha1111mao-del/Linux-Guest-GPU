@@ -14,10 +14,15 @@
 #include <linux/slab.h>
 
 #include <drm/panthor_drm.h>
+#include <asm/set_memory.h>
 
 #include "panthor_device.h"
 #include "panthor_gem.h"
 #include "panthor_mmu.h"
+
+static bool native_realm_wc;
+module_param(native_realm_wc, bool, 0444);
+MODULE_PARM_DESC(native_realm_wc, "Use write-combining for private exclusive Realm user BOs");
 
 bool panthor_gem_realm_gpu_enabled(void)
 {
@@ -120,7 +125,8 @@ panthor_gem_sync_realm_private_bo(struct panthor_gem_object *bo,
 
 bool panthor_gem_needs_realm_sync(struct panthor_gem_object *bo)
 {
-	return panthor_gem_realm_private_bo(bo) && !(bo->flags & PANTHOR_BO_GPU_ONLY);
+	return panthor_gem_realm_private_bo(bo) && !(bo->flags & PANTHOR_BO_GPU_ONLY) &&
+	       !bo->realm_wc_pages;
 }
 
 int panthor_gem_sync_realm_bo_for_device(struct panthor_gem_object *bo,
@@ -243,6 +249,13 @@ static void panthor_gem_free_object(struct drm_gem_object *obj)
 	struct panthor_gem_object *bo = to_panthor_bo(obj);
 	struct drm_gem_object *vm_root_gem = bo->exclusive_vm_root_gem;
 
+	while (bo->realm_wc_pages) {
+		struct page *page = bo->base.pages[bo->realm_wc_pages - 1];
+
+		if (drm_WARN_ON(obj->dev, realm_set_page_writecombine(page, false)))
+			return; /* Keep the pin if the allocator's mapping cannot be restored. */
+		bo->realm_wc_pages--;
+	}
 	panthor_gem_unshare_realm_gpu_pages(bo);
 
 	drm_gem_free_mmap_offset(&bo->base.base);
@@ -541,6 +554,19 @@ int panthor_gem_create_with_handle(struct drm_file *file,
 	ret = panthor_gem_share_realm_gpu_pages(bo);
 	if (ret)
 		goto err_put_object;
+
+	if (native_realm_wc && exclusive_vm && bo->realm_gpu_shared_pinned) {
+		unsigned long pages = shmem->base.size >> PAGE_SHIFT;
+
+		while (bo->realm_wc_pages < pages) {
+			ret = realm_set_page_writecombine(shmem->pages[bo->realm_wc_pages], true);
+			if (ret)
+				goto err_put_object;
+			bo->realm_wc_pages++;
+		}
+		shmem->map_wc = true;
+		drm_info_once(ddev, "Realm exclusive BO uses non-cacheable CPU aliases\n");
+	}
 
 	/*
 	 * Allocate an id of idr table where the obj is registered

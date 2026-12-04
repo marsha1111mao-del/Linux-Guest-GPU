@@ -71,6 +71,8 @@ struct panthor_gem_object {
 	 */
 	bool realm_gpu_shared_pinned;
 
+	unsigned long realm_wc_pages;
+
 	/* Metadata only: these Client pages never have Proxy shmem/CPU backing. */
 	u64 rmm_private_handle;
 	u64 rmm_channel;

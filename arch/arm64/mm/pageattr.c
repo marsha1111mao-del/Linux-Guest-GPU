@@ -202,6 +202,53 @@ int set_direct_map_default_noflush(struct page *page)
 				   PAGE_SIZE, change_page_range, &data);
 }
 
+struct realm_cache_attr {
+	unsigned long pfn;
+	bool enable;
+	bool changed;
+};
+
+static int realm_change_page_cache_attr(pte_t *ptep, unsigned long addr,
+					void *data)
+{
+	struct realm_cache_attr *change = data;
+	pte_t pte = __ptep_get(ptep);
+	pteval_t normal_attr = pgprot_val(pgprot_tagged(PAGE_KERNEL)) & PTE_ATTRINDX_MASK;
+	pteval_t wc_attr = PTE_ATTRINDX(MT_NORMAL_NC);
+	pteval_t old_attr = change->enable ? normal_attr : wc_attr;
+	pteval_t new_attr = change->enable ? wc_attr : normal_attr;
+
+	if (!pte_valid(pte) || pte_cont(pte) || pte_pfn(pte) != change->pfn ||
+	    (pte_val(pte) & PTE_ATTRINDX_MASK) != old_attr)
+		return -EINVAL;
+
+	/* The caller has exclusive access to the pinned page and its aliases. */
+	if (change->enable)
+		dcache_clean_inval_poc(addr, addr + PAGE_SIZE);
+	else
+		dsb(sy);
+	__set_pte(ptep, __pte(pte_val(pte) & ~PTE_VALID));
+	flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
+	__set_pte(ptep, __pte((pte_val(pte) & ~PTE_ATTRINDX_MASK) | new_attr));
+	dsb(ishst);
+	isb();
+	change->changed = true;
+	return 0;
+}
+
+int realm_set_page_writecombine(struct page *page, bool enable)
+{
+	struct realm_cache_attr change = { .pfn = page_to_pfn(page), .enable = enable };
+	int ret;
+
+	if (!is_realm_world() || system_supports_mte())
+		return -EOPNOTSUPP;
+	ret = apply_to_existing_page_range(&init_mm, (unsigned long)page_address(page),
+					 PAGE_SIZE, realm_change_page_cache_attr, &change);
+	return ret ?: (change.changed ? 0 : -EINVAL);
+}
+EXPORT_SYMBOL_GPL(realm_set_page_writecombine);
+
 static int __set_memory_enc_dec(unsigned long addr,
 				int numpages,
 				bool encrypt)
